@@ -1,0 +1,23 @@
+retrieval:
+  top_k: 5
+  dense_top_k: 12
+  bm25_top_k: 12
+  dense_weight: 0.6
+  bm25_weight: 0.4
+  rrf_k: 60
+  include_deprecated: false
+  max_access_level: internal
+  recency_boost_weight: 0.15
+  recency_half_life_days: 365
+  enable_reranker: true
+  reranker_mode: lexical_overlap
+  reranker_model: null
+  min_score_threshold: 0.0
+  chunk_size_chars: 900
+  chunk_overlap_chars: 150
+embedding:
+  model: gemini-embedding-001
+  dimensions: 768
+generation:
+  require_citations: true
+  abstain_when_insufficient: true

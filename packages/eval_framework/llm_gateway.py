@@ -1,0 +1,470 @@
+"""Provider-agnostic LLM Gateway enforcing Cross-Model Judge Isolation (Sec 6).
+
+Supports `provider/model` routing across:
+- `gemini/<model>`      (Google GenAI SDK via GEMINI_API_KEY)
+- `ollama/<model>`      (Local Ollama HTTP API via OLLAMA_BASE_URL, zero cost)
+- `groq/<model>`        (Groq OpenAI-compatible API via GROQ_API_KEY, fast free tier)
+- `openai/<model>`      (OpenAI API via OPENAI_API_KEY)
+- `openrouter/<model>`  (OpenRouter API via OPENROUTER_API_KEY)
+- `anthropic/<model>`   (Anthropic Messages API via ANTHROPIC_API_KEY)
+- `mock/<model>`        (Injectable deterministic mock handler for offline testing)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, Field
+
+
+class CrossModelIsolationError(ValueError):
+    """Raised when an LLM-as-a-judge shares a model family with the Generator Agent."""
+
+
+class LLMCallResponse(BaseModel):
+    """Normalized LLM completion response with cost, token, and latency telemetry."""
+
+    text: str
+    model_spec: str
+    provider: str
+    model_family: str
+    latency_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    raw_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+# Approximate per-1M token USD pricing (input, output) for cost tracking & SLA gates.
+# Local Ollama models have $0.00 API cost.
+ESTIMATED_PRICE_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini": (0.10, 0.40),
+    "ollama": (0.0, 0.0),
+    "groq": (0.05, 0.08),
+    "openai": (0.15, 0.60),
+    "anthropic": (0.25, 1.25),
+    "openrouter": (0.10, 0.40),
+    "mock": (0.0, 0.0),
+}
+
+
+def parse_model_spec(model_spec: str) -> tuple[str, str]:
+    """Parse 'provider/model_name' into (provider, model_name)."""
+    if "/" in model_spec:
+        provider, model_name = model_spec.split("/", 1)
+        return provider.strip().lower(), model_name.strip()
+    lower = model_spec.lower()
+    if lower.startswith("gemini"):
+        return "gemini", model_spec
+    if lower.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai", model_spec
+    if lower.startswith("claude"):
+        return "anthropic", model_spec
+    return "ollama", model_spec
+
+
+def extract_model_family(model_spec: str) -> str:
+    """Identify the underlying model family to enforce cross-model isolation."""
+    provider, model_name = parse_model_spec(model_spec)
+    lower = model_name.lower()
+    if "gemini" in lower or "gemma" in lower:
+        return "google_gemini"
+    if "qwen" in lower:
+        return "alibaba_qwen"
+    if "llama" in lower:
+        return "meta_llama"
+    if "claude" in lower:
+        return "anthropic_claude"
+    if "gpt" in lower or lower.startswith(("o1", "o3", "o4")):
+        return "openai_gpt"
+    if "mistral" in lower or "mixtral" in lower:
+        return "mistral"
+    if "deepseek" in lower:
+        return "deepseek"
+    if provider == "mock":
+        return f"mock_{lower}"
+    return f"{provider}_{lower.split(':')[0].split('-')[0]}"
+
+
+def assert_cross_model_isolation(
+    generator_model: str,
+    judge_model: str,
+    *,
+    enforce: bool = True,
+) -> tuple[str, str]:
+    """Verify generator and judge belong to distinct model families."""
+    gen_family = extract_model_family(generator_model)
+    judge_family = extract_model_family(judge_model)
+    if enforce and gen_family == judge_family:
+        raise CrossModelIsolationError(
+            f"Cross-Model Isolation violation: generator '{generator_model}' "
+            f"(family={gen_family}) and judge '{judge_model}' (family={judge_family}) "
+            "must use distinct model families."
+        )
+    return gen_family, judge_family
+
+
+def estimate_cost_usd(provider: str, prompt_tokens: int, completion_tokens: int) -> float:
+    in_price, out_price = ESTIMATED_PRICE_PER_1M.get(provider, (0.10, 0.40))
+    cost = (prompt_tokens * in_price + completion_tokens * out_price) / 1_000_000.0
+    return round(cost, 8)
+
+
+MockHandler = Callable[[str, str, str, bool], str | LLMCallResponse]
+
+
+class LLMGateway:
+    """Unified async/sync LLM router with cross-model verification and telemetry."""
+
+    def __init__(
+        self,
+        *,
+        ollama_base_url: str | None = None,
+        mock_handler: MockHandler | None = None,
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        self.ollama_base_url = (
+            ollama_base_url or os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
+        ).rstrip("/")
+        self._mock_handler = mock_handler
+        self.timeout_seconds = timeout_seconds
+
+    async def acomplete(
+        self,
+        *,
+        model_spec: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.0,
+        max_output_tokens: int = 1024,
+        json_mode: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> LLMCallResponse:
+        provider, model_name = parse_model_spec(model_spec)
+        family = extract_model_family(model_spec)
+        timeout = timeout_seconds or self.timeout_seconds
+        t0 = time.perf_counter()
+
+        if provider == "mock":
+            if self._mock_handler is None:
+                raise RuntimeError(
+                    f"Mock model '{model_spec}' requested but no mock_handler was provided."
+                )
+            res = self._mock_handler(model_spec, system_prompt, user_prompt, json_mode)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if isinstance(res, LLMCallResponse):
+                return res
+            prompt_tok = max(1, (len(system_prompt) + len(user_prompt)) // 4)
+            comp_tok = max(1, len(res) // 4)
+            return LLMCallResponse(
+                text=res,
+                model_spec=model_spec,
+                provider="mock",
+                model_family=family,
+                latency_ms=round(elapsed_ms, 2),
+                prompt_tokens=prompt_tok,
+                completion_tokens=comp_tok,
+                total_tokens=prompt_tok + comp_tok,
+                cost_usd=0.0,
+            )
+
+        if provider == "gemini":
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._call_gemini_sync,
+                    model_spec,
+                    model_name,
+                    family,
+                    system_prompt,
+                    user_prompt,
+                    temperature,
+                    max_output_tokens,
+                    json_mode,
+                ),
+                timeout=timeout,
+            )
+
+        if provider == "ollama":
+            return await self._call_ollama_async(
+                model_spec=model_spec,
+                model_name=model_name,
+                family=family,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                json_mode=json_mode,
+                timeout=timeout,
+            )
+
+        if provider in {"groq", "openai", "openrouter"}:
+            return await self._call_openai_compat_async(
+                provider=provider,
+                model_spec=model_spec,
+                model_name=model_name,
+                family=family,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                json_mode=json_mode,
+                timeout=timeout,
+            )
+
+        if provider == "anthropic":
+            return await self._call_anthropic_async(
+                model_spec=model_spec,
+                model_name=model_name,
+                family=family,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout=timeout,
+            )
+
+        raise ValueError(f"Unsupported LLM provider '{provider}' in model spec '{model_spec}'.")
+
+    def complete(
+        self,
+        *,
+        model_spec: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.0,
+        max_output_tokens: int = 1024,
+        json_mode: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> LLMCallResponse:
+        return asyncio.run(
+            self.acomplete(
+                model_spec=model_spec,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                json_mode=json_mode,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+
+    def _call_gemini_sync(
+        self,
+        model_spec: str,
+        model_name: str,
+        family: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        json_mode: bool,
+    ) -> LLMCallResponse:
+        from google import genai
+        from google.genai import types
+
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is required for Gemini provider.")
+
+        t0 = time.perf_counter()
+        client = genai.Client(api_key=api_key)
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+        }
+        if json_mode:
+            cfg_kwargs["response_mime_type"] = "application/json"
+
+        response = client.models.generate_content(
+            model=model_name,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        meta = getattr(response, "usage_metadata", None)
+        p_tok = int(getattr(meta, "prompt_token_count", 0) or 0)
+        c_tok = int(getattr(meta, "candidates_token_count", 0) or 0)
+        t_tok = int(getattr(meta, "total_token_count", p_tok + c_tok) or (p_tok + c_tok))
+        return LLMCallResponse(
+            text=(response.text or "").strip(),
+            model_spec=model_spec,
+            provider="gemini",
+            model_family=family,
+            latency_ms=round(elapsed_ms, 2),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+            cost_usd=estimate_cost_usd("gemini", p_tok, c_tok),
+        )
+
+    async def _call_ollama_async(
+        self,
+        *,
+        model_spec: str,
+        model_name: str,
+        family: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        json_mode: bool,
+        timeout: float,
+    ) -> LLMCallResponse:
+        t0 = time.perf_counter()
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_output_tokens,
+            },
+        }
+        if json_mode:
+            payload["format"] = "json"
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(f"{self.ollama_base_url}/api/chat", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        text = (data.get("message", {}).get("content") or "").strip()
+        p_tok = int(data.get("prompt_eval_count") or 0)
+        c_tok = int(data.get("eval_count") or 0)
+        return LLMCallResponse(
+            text=text,
+            model_spec=model_spec,
+            provider="ollama",
+            model_family=family,
+            latency_ms=round(elapsed_ms, 2),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=p_tok + c_tok,
+            cost_usd=0.0,
+        )
+
+    async def _call_openai_compat_async(
+        self,
+        *,
+        provider: str,
+        model_spec: str,
+        model_name: str,
+        family: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        json_mode: bool,
+        timeout: float,
+    ) -> LLMCallResponse:
+        endpoints = {
+            "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1/chat/completions"),
+            "openai": ("OPENAI_API_KEY", "https://api.openai.com/v1/chat/completions"),
+            "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1/chat/completions"),
+        }
+        env_var, url = endpoints[provider]
+        api_key = os.getenv(env_var)
+        if not api_key:
+            raise ValueError(f"{env_var} is required for provider '{provider}'.")
+
+        t0 = time.perf_counter()
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "temperature": temperature,
+            "max_tokens": max_output_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+        usage = data.get("usage") or {}
+        p_tok = int(usage.get("prompt_tokens") or 0)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+        return LLMCallResponse(
+            text=text,
+            model_spec=model_spec,
+            provider=provider,
+            model_family=family,
+            latency_ms=round(elapsed_ms, 2),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+            cost_usd=estimate_cost_usd(provider, p_tok, c_tok),
+        )
+
+    async def _call_anthropic_async(
+        self,
+        *,
+        model_spec: str,
+        model_name: str,
+        family: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int,
+        timeout: float,
+    ) -> LLMCallResponse:
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise ValueError("ANTHROPIC_API_KEY is required for provider 'anthropic'.")
+
+        t0 = time.perf_counter()
+        payload = {
+            "model": model_name,
+            "max_tokens": max_output_tokens,
+            "temperature": temperature,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                "https://api.anthropic.com/v1/messages", headers=headers, json=payload
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        blocks = data.get("content") or []
+        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        usage = data.get("usage") or {}
+        p_tok = int(usage.get("input_tokens") or 0)
+        c_tok = int(usage.get("output_tokens") or 0)
+        return LLMCallResponse(
+            text=text,
+            model_spec=model_spec,
+            provider="anthropic",
+            model_family=family,
+            latency_ms=round(elapsed_ms, 2),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=p_tok + c_tok,
+            cost_usd=estimate_cost_usd("anthropic", p_tok, c_tok),
+        )

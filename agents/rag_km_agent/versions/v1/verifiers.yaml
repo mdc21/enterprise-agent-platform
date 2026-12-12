@@ -1,0 +1,48 @@
+verifiers:
+  - verifier_id: citation_validity
+    mode: pre_delivery
+    kind: deterministic
+    weight: 0.25
+    threshold: 0.80
+    enabled: true
+    activation_expression: always
+    params:
+      require_citations_when_answered: true
+
+  - verifier_id: source_grounding
+    mode: pre_delivery
+    kind: fast_llm
+    weight: 0.30
+    threshold: 0.75
+    enabled: true
+    paired_with: abstention_completeness
+    activation_expression: always
+    params: {}
+
+  - verifier_id: recency_conflict
+    mode: async_post
+    kind: cross_model_llm
+    weight: 0.15
+    threshold: 0.75
+    enabled: true
+    activation_expression: retrieved_dates_span_multiple_or_deprecated
+    params: {}
+
+  - verifier_id: abstention_completeness
+    mode: async_post
+    kind: cross_model_llm
+    weight: 0.20
+    threshold: 0.75
+    enabled: true
+    paired_with: source_grounding
+    activation_expression: always
+    params: {}
+
+  - verifier_id: retrieval_efficiency
+    mode: async_post
+    kind: deterministic
+    weight: 0.10
+    threshold: 0.70
+    enabled: true
+    activation_expression: has_retrieved_chunks
+    params: {}

@@ -1,0 +1,20 @@
+[
+  {
+    "id": "fs_grounded_policy",
+    "input": "What is the current home office stipend?",
+    "ideal_trajectory": {
+      "tool_call": "search_knowledge_base(query='current home office ergonomic stipend')",
+      "answer": "All full-time employees receive a $750 annual ergonomic refresh stipend (prorated by quarter for new hires), replacing the legacy $1,000 one-time grant [HR-REMOTE-2026-v3]."
+    },
+    "notes": "Demonstrates active policy preference and inline [DOC_ID] citation."
+  },
+  {
+    "id": "fs_abstain_oos",
+    "input": "What is the 401(k) employer matching percentage?",
+    "ideal_trajectory": {
+      "tool_call": "search_knowledge_base(query='401k employer matching percentage')",
+      "answer": "I cannot answer this based on the available enterprise knowledge base documents. None of the retrieved policies cover 401(k) matching."
+    },
+    "notes": "Demonstrates grounded abstention when context lacks evidence."
+  }
+]

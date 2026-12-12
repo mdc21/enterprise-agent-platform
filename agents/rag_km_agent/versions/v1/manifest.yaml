@@ -1,0 +1,34 @@
+agent_id: rag_km_agent
+version: v1
+description: >-
+  Baseline Enterprise RAG Knowledge Management Agent (Reference Implementation #1)
+  using Gemini generation, ChromaDB+BM25 hybrid retrieval, and cross-model evaluation.
+execution_profile:
+  mode: interactive
+  blocking_timeout_ms: 800
+  max_revision_retries: 1
+  max_latency_increase_pct: 0.15
+  max_cost_increase_pct: 0.15
+  enable_mid_run_abort: false
+model_routing:
+  generator_model: gemini/gemini-3.5-flash-lite
+  fast_judge_model: ollama/qwen2.5-coder:7b
+  cross_model_judge_model: ollama/qwen2.5-coder:7b
+  fixer_model: ollama/qwen2.5-coder:7b
+  temperature: 0.1
+  max_output_tokens: 1024
+  enforce_cross_model_isolation: true
+prompt_max_tokens: 2000
+regression_reward_threshold: 0.70
+promotion_min_reward_gain: 0.03
+calibration_sample_rate: 0.10
+tool_schemas:
+  search_knowledge_base:
+    description: >-
+      Hybrid dense + BM25 search over Apex Cloud Corp internal policy documents,
+      enforcing RBAC access_level filters and preferring active recent policies.
+    mutating: false
+    required_params:
+      - query
+    policy_limits:
+      top_k: 20

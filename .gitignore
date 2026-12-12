@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & secrets
+.env
+.env.local
+
+# Local vector stores & runtime artifacts
+agents/rag_km_agent/.chroma_db/
+.eval_store/
+*.sqlite3
+*.db
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
