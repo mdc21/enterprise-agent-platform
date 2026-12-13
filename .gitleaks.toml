@@ -15,4 +15,5 @@ regexes = [
   '''your_openai_api_key_here''',
   '''your_anthropic_api_key_here''',
   '''your_openrouter_api_key_here''',
+  '''replace_with_strong_random_secret''',
 ]

@@ -19,6 +19,9 @@ ExecutionProfileMode = Literal["interactive", "async_batch"]
 VerifierMode = Literal["pre_action", "pre_delivery", "async_post"]
 VerifierKind = Literal["deterministic", "fast_llm", "cross_model_llm"]
 EnvironmentMode = Literal["production", "offline_eval"]
+FailMode = Literal["fail_closed", "degrade", "fail_open"]
+AssuranceLevel = Literal["full", "degraded", "failed_closed"]
+ApprovalStatus = Literal["pending", "approved", "rejected", "expired"]
 
 
 def utc_now_iso() -> str:
@@ -62,6 +65,8 @@ class VerifierSpec(BaseModel):
     weight: float = Field(ge=0.0, le=10.0)
     threshold: float = Field(ge=0.0, le=1.0)
     enabled: bool = True
+    on_error: FailMode = "fail_closed"
+    on_timeout: FailMode = "fail_closed"
     paired_with: str | None = None
     activation_expression: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
@@ -193,12 +198,15 @@ class ToolCallRecord(BaseModel):
 
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = None
     mutating: bool = False
     risk_level: Literal["low", "medium", "high"] = "low"
     required_roles: list[str] = Field(default_factory=list)
     output: Any = None
     blocked: bool = False
     hitl_escalated: bool = False
+    approval_id: str | None = None
+    reason_code: str | None = None
     error: str | None = None
     latency_ms: float = 0.0
 
@@ -243,6 +251,8 @@ class ExecutionBundle(BaseModel):
     retry_count: int = 0
     fallback_triggered: bool = False
     hitl_escalated: bool = False
+    assurance_level: AssuranceLevel = "full"
+    degraded_reasons: list[str] = Field(default_factory=list)
 
 
 class VerifierResult(BaseModel):
@@ -253,9 +263,11 @@ class VerifierResult(BaseModel):
     score: float = Field(ge=0.0, le=1.0)
     passed: bool
     explanation: str
+    reason_code: str | None = None
     latency_ms: float = 0.0
     skipped: bool = False
     timed_out: bool = False
+    errored: bool = False
     weight: float = 0.0
     threshold: float = 0.0
     cost_usd: float = 0.0
@@ -276,6 +288,33 @@ class EvaluationRecord(BaseModel):
     active_weight_sum: float = 0.0
     alerts: list[str] = Field(default_factory=list)
     passed_all_blocking: bool = True
+    assurance_level: AssuranceLevel = "full"
+    degraded_reasons: list[str] = Field(default_factory=list)
+    has_verifier_errors: bool = False
+
+
+class HITLApprovalRecord(BaseModel):
+    """First-class HITL approval workflow record enforcing four-eyes & idempotent execution."""
+
+    approval_id: str = Field(default_factory=lambda: str(uuid4()))
+    trace_id: str
+    agent_id: str
+    agent_version: str
+    requester_id: str
+    requester_roles: list[str] = Field(default_factory=list)
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str
+    reason_code: str
+    reason: str
+    status: ApprovalStatus = "pending"
+    created_at: str = Field(default_factory=utc_now_iso)
+    expires_at: str | None = None
+    decided_at: str | None = None
+    decided_by: str | None = None
+    decision_notes: str = ""
+    executed_at: str | None = None
+    execution_result: Any = None
 
 
 class RegressionCandidate(BaseModel):
@@ -345,6 +384,8 @@ class TrialResult(BaseModel):
     blocking_passed: bool = True
     failed_verifiers: list[str] = Field(default_factory=list)
     explanations: dict[str, str] = Field(default_factory=dict)
+    invalidated: bool = False
+    invalidation_reason: str | None = None
 
 
 class TaskVarianceStats(BaseModel):
@@ -376,6 +417,7 @@ class BenchmarkReport(BaseModel):
     mean_latency_ms: float = 0.0
     mean_cost_usd: float = 0.0
     mean_tokens: float = 0.0
+    invalidated_trials: int = 0
     per_verifier_mean: dict[str, float] = Field(default_factory=dict)
     per_verifier_min: dict[str, float] = Field(default_factory=dict)
 

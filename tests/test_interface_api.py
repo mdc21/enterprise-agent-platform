@@ -1,4 +1,4 @@
-"""Tests for FastAPI Gateway & Trace Viewer UI under interface/api.py."""
+"""Tests for hardened FastAPI Gateway & Trace Viewer UI under interface/api.py."""
 
 from __future__ import annotations
 
@@ -12,9 +12,17 @@ from agents.it_crm_agent.config import load_it_crm_bundle
 from agents.rag_km_agent.config import DEFAULT_CORPUS_DIR, load_agent_bundle
 from agents.rag_km_agent.embeddings import LocalHashEmbeddingProvider
 from agents.rag_km_agent.local_rag import LocalRAGEnvironment
+from eval_framework.auth import TokenVerifier, issue_hs256_token
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.trace_store import SQLiteTraceStore
 from interface.api import create_app
+
+JWT_SECRET = "test-interface-api-jwt-secret-key"
+
+
+def _bearer(sub: str, roles: list[str]) -> dict[str, str]:
+    tok = issue_hs256_token(sub=sub, roles=roles, secret=JWT_SECRET)
+    return {"Authorization": f"Bearer {tok}"}
 
 
 def _make_gateway() -> LLMGateway:
@@ -27,7 +35,8 @@ def _make_gateway() -> LLMGateway:
         if json_mode and ("completeness" in low_sys or "operations verifier" in low_sys):
             return json.dumps({"score": 0.95, "explanation": "Complete."})
         if json_mode and "it & crm" in low_sys:
-            if "1200" in user_prompt:
+            req_line = user_prompt.splitlines()[0]
+            if "$1200" in req_line:
                 return json.dumps(
                     {
                         "actions": [
@@ -85,12 +94,19 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     )
     env.ingest_corpus(corpus_dir=DEFAULT_CORPUS_DIR, reset=True)
 
+    rag_ds = tmp_path / "rag_datasets"
+    crm_ds = tmp_path / "crm_datasets"
+    rag_ds.mkdir()
+    crm_ds.mkdir()
+
     app = create_app(
         trace_store=store,
         llm_gateway=_make_gateway(),
         rag_env=env,
         rag_bundle_override=_mock_routing(load_agent_bundle("v1")),
         it_crm_bundle_override=_mock_routing(load_it_crm_bundle("v1")),
+        token_verifier=TokenVerifier(hs256_secret=JWT_SECRET),
+        dataset_dirs_override={"rag_km_agent": rag_ds, "it_crm_agent": crm_ds},
     )
     client = TestClient(app)
 
@@ -99,15 +115,15 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     assert ui_res.status_code == 200
     assert "Enterprise Self-Healing Agentic Platform" in ui_res.text
 
-    agents_res = client.get("/api/agents")
+    agents_res = client.get("/api/agents", headers=_bearer("alice", ["internal"]))
     assert agents_res.status_code == 200
     agent_ids = {a["agent_id"] for a in agents_res.json()["agents"]}
     assert agent_ids == {"rag_km_agent", "it_crm_agent"}
 
-    # 2. Online Gated RAG Chat (with PII to verify automatic redaction in persisted trace)
+    # 2. Online Gated RAG Chat with verified JWT (PII auto-redacted in persisted trace)
     rag_res = client.post(
         "/api/chat/rag",
-        headers={"X-User-Id": "alice", "X-User-Roles": "internal"},
+        headers=_bearer("alice", ["internal"]),
         json={"query": "Email alice@apexcloud.io about the home office stipend"},
     )
     assert rag_res.status_code == 200
@@ -115,43 +131,56 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     assert rag_body["fallback_triggered"] is False
     assert rag_body["evaluation"]["cumulative_reward"] >= 0.9
 
-    # 3. Trace Detail verifies PII redaction & full evaluation payload
-    detail = client.get(f"/api/traces/{rag_body['trace_id']}").json()
+    # 3. Trace Detail requires reviewer/approver/admin role; PII redaction verified
+    assert client.get(f"/api/traces/{rag_body['trace_id']}", headers=_bearer("alice", ["internal"])).status_code == 403
+    detail = client.get(
+        f"/api/traces/{rag_body['trace_id']}", headers=_bearer("rev1", ["reviewer"])
+    ).json()
     assert "[REDACTED_EMAIL]" in detail["trace"]["task_input"]
-    assert len(detail["evaluations"]) >= 2  # pre_delivery + async_post
+    assert len(detail["evaluations"]) >= 2
 
-    # 4. IT/CRM over-limit refund triggers Hook 1 HITL + Regression Queue
+    # 4. IT/CRM over-limit refund triggers Hook 1 HITL + creates pending approval + Regression Queue
     crm_res = client.post(
         "/api/agents/it-crm/run",
-        json={"query": "Issue $1200 refund on TKT-1002", "roles": ["support_tier2"]},
+        headers=_bearer("rep_alice", ["support_tier2"]),
+        json={"query": "Issue $1200 refund on TKT-1002"},
     )
     assert crm_res.status_code == 200
     crm_body = crm_res.json()
     assert crm_body["hitl_escalated"] is True
     assert crm_body["final_env_state"]["refunds"] == []
 
-    # 5. Regression Candidate Queue + Promote to JSONL
-    reg_res = client.get("/api/regressions").json()
+    # 5. Regression Candidate Queue + server-derived promotion (requires reviewer/admin)
+    assert client.get("/api/regressions", headers=_bearer("alice", ["internal"])).status_code == 403
+    reg_res = client.get("/api/regressions", headers=_bearer("rev1", ["reviewer"])).json()
     assert len(reg_res["candidates"]) >= 1
     cand_id = reg_res["candidates"][0]["candidate_id"]
     promote_res = client.post(
         f"/api/regressions/{cand_id}/promote",
-        json={"target_jsonl": str(tmp_path / "promoted_failures.jsonl")},
+        headers=_bearer("rev1", ["reviewer"]),
+        json={"agent_id": "it_crm_agent", "split": "failures"},
     )
     assert promote_res.status_code == 200
-    assert (tmp_path / "promoted_failures.jsonl").exists()
+    assert promote_res.json()["actor_id"] == "rev1"
+    assert (crm_ds / "failures.jsonl").exists()
 
-    # 6. Human Calibration Queue + Review + Agreement
-    cal_res = client.get("/api/calibration?status=pending").json()
+    # 6. Human Calibration Queue + Review + Agreement (requires reviewer/admin)
+    cal_res = client.get(
+        "/api/calibration?status=pending", headers=_bearer("rev1", ["reviewer"])
+    ).json()
     assert len(cal_res["items"]) >= 1
     audit_id = cal_res["items"][0]["audit_id"]
     rev_res = client.post(
         f"/api/calibration/{audit_id}/review",
+        headers=_bearer("rev1", ["reviewer"]),
         json={"human_scores": {"source_grounding": 1.0}, "reviewer_notes": "Accurate."},
     )
     assert rev_res.status_code == 200
     assert rev_res.json()["item"]["status"] == "reviewed"
+    assert rev_res.json()["actor_id"] == "rev1"
 
-    # 7. Audit events endpoint
-    audit_events = client.get("/api/audit-events?limit=20").json()
-    assert len(audit_events["events"]) >= 4
+    # 7. Audit events endpoint records actors
+    audit_events = client.get(
+        "/api/audit-events?limit=30", headers=_bearer("rev1", ["reviewer"])
+    ).json()
+    assert any(e["payload"].get("actor_id") == "rev1" for e in audit_events["events"])

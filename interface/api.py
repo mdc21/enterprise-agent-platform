@@ -1,31 +1,44 @@
-"""FastAPI Gateway & Trace/Eval Viewer API (Tech Spec Section 1.A).
+"""FastAPI Gateway & Trace/Eval Viewer API — Phase 3.5 Wave 1 Hardened.
 
-Exposes:
-- Online Chat/Action Gateway with RBAC propagation & OnlineGateMiddleware (Hook 1 + Hook 2 + Async)
-- Auditable Trace & Evaluation Viewer endpoints
-- Regression Candidate Queue & promotion endpoints
-- Human Calibration Audit Queue & judge-to-human agreement metrics
-- Interactive Trace Viewer UI at GET /
+Security & Trust Guarantees:
+- Verified JWT/OIDC bearer authentication on all API endpoints (roles & user_id come
+  strictly from verified token claims; never from JSON request bodies or bare headers).
+- No client-side `gated: false` bypass (ungated mode only via server env `EVAL_ALLOW_UNGATED_DEV=true`
+  and `admin` role).
+- No client-side `target_jsonl` arbitrary filesystem writes (server derives allowlisted dataset path).
+- Strict `^v\\d+$` version validation (prevents version path traversal).
+- Role enforcement (`reviewer`/`admin` on calibration, regression, audit; `approver`/`admin`
+  on HITL approvals) + actor attribution on every mutation.
+- First-class HITL approval queue (`/api/approvals`) with four-eyes separation & exactly-once execution.
 """
 
 from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agents.it_crm_agent.agent import ITCRMAgent
-from agents.it_crm_agent.config import load_it_crm_bundle, parse_it_crm_domain_config
+from agents.it_crm_agent.config import (
+    DEFAULT_DATASETS_DIR as IT_CRM_DATASETS_DIR,
+)
+from agents.it_crm_agent.config import (
+    load_it_crm_bundle,
+    parse_it_crm_domain_config,
+)
 from agents.it_crm_agent.mock_api_adapter import ITCRMMockAPIAdapter
 from agents.it_crm_agent.verifiers import build_it_crm_verifier_registry
 from agents.rag_km_agent.config import (
-    DEFAULT_DATASETS_DIR,
+    DEFAULT_DATASETS_DIR as RAG_DATASETS_DIR,
+)
+from agents.rag_km_agent.config import (
     DEFAULT_PERSIST_DIR,
     load_agent_bundle,
     parse_rag_domain_config,
@@ -35,60 +48,101 @@ from agents.rag_km_agent.generator import RAGGeneratorAgent
 from agents.rag_km_agent.local_rag import LocalRAGEnvironment
 from agents.rag_km_agent.models import RetrievalFilter
 from agents.rag_km_agent.verifiers import build_rag_verifier_registry
+from eval_framework.auth import (
+    AuthError,
+    TokenVerifier,
+    VerifiedPrincipal,
+    require_any_role,
+    validate_version_id,
+)
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
-from eval_framework.schemas import UserContext
+from eval_framework.schemas import HITLApprovalRecord
 from eval_framework.trace_store import SQLiteTraceStore
 from eval_framework.verifier_engine import VerifierEngine
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+ALLOWED_DATASET_DIRS: dict[str, Path] = {
+    "rag_km_agent": RAG_DATASETS_DIR,
+    "it_crm_agent": IT_CRM_DATASETS_DIR,
+}
+ALLOWED_PROMOTE_SPLITS: frozenset[str] = frozenset({"failures", "train"})
+
+ApprovalExecutor = Callable[[HITLApprovalRecord], Any]
+
 
 class RAGChatRequest(BaseModel):
+    """Strict request schema: rejects unknown fields like `roles`, `user_id`, or `gated`."""
+
+    model_config = ConfigDict(extra="forbid")
+
     query: str = Field(min_length=1)
     version: str = "v1"
-    user_id: str | None = None
-    roles: list[str] | None = None
     department: str | None = None
     include_deprecated: bool = False
-    gated: bool = True
     await_async_grading: bool = True
+
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, value: str) -> str:
+        return validate_version_id(value)
 
 
 class ITCRMRunRequest(BaseModel):
+    """Strict request schema: rejects unknown fields like `roles` or `user_id`."""
+
+    model_config = ConfigDict(extra="forbid")
+
     query: str = Field(min_length=1)
     version: str = "v1"
-    user_id: str | None = None
-    roles: list[str] | None = None
     seed_config: dict[str, Any] = Field(default_factory=dict)
     await_async_grading: bool = True
 
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, value: str) -> str:
+        return validate_version_id(value)
+
 
 class HumanCalibrationReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     human_scores: dict[str, float]
     reviewer_notes: str = ""
 
 
 class PromoteRegressionRequest(BaseModel):
-    target_jsonl: str | None = None
+    """Server derives dataset path strictly from validated agent_id + split (no target_jsonl)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: Literal["rag_km_agent", "it_crm_agent"] = "rag_km_agent"
+    split: Literal["failures", "train"] = "failures"
 
 
-def _resolve_user_context(
-    *,
-    body_user_id: str | None,
-    body_roles: list[str] | None,
-    header_user_id: str | None,
-    header_roles: str | None,
-    default_roles: list[str],
-) -> UserContext:
-    user_id = body_user_id or header_user_id or "api_user"
-    if body_roles:
-        roles = body_roles
-    elif header_roles:
-        roles = [r.strip() for r in header_roles.split(",") if r.strip()]
-    else:
-        roles = list(default_roles)
-    return UserContext(user_id=user_id, roles=roles)
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approved", "rejected"]
+    notes: str = ""
+
+
+def _default_it_crm_approval_executor(
+    shared_adapter: ITCRMMockAPIAdapter,
+) -> ApprovalExecutor:
+    """Execute an approved IT/CRM tool once with its deterministic idempotency_key."""
+
+    def _execute(record: HITLApprovalRecord) -> Any:
+        if not shared_adapter._initialized:
+            shared_adapter.setup({})
+        tools = shared_adapter.get_tools()
+        tool_fn = tools.get(record.tool_name)
+        if tool_fn is None:
+            raise ValueError(f"No approval executor available for tool '{record.tool_name}'.")
+        return tool_fn(**record.arguments, idempotency_key=record.idempotency_key)
+
+    return _execute
 
 
 def create_app(
@@ -98,29 +152,56 @@ def create_app(
     rag_env: LocalRAGEnvironment | None = None,
     rag_bundle_override: Any | None = None,
     it_crm_bundle_override: Any | None = None,
+    token_verifier: TokenVerifier | None = None,
+    dataset_dirs_override: dict[str, Path] | None = None,
+    approval_executor: ApprovalExecutor | None = None,
 ) -> FastAPI:
-    """Create a configured FastAPI app with clean dependency injection for prod & tests."""
+    """Create a hardened FastAPI app with verified JWT/OIDC auth & HITL approvals."""
     load_dotenv()
 
     app = FastAPI(
         title="Enterprise Self-Healing Agentic Platform Gateway",
-        version="0.2.0",
-        description="Online Runtime Quality Gates, Multi-Agent Execution, and Auditable Trace Viewer.",
+        version="0.3.5",
+        description="Verified-Auth Online Quality Gates, HITL Approvals, and Auditable Trace Viewer.",
     )
 
     store = trace_store or SQLiteTraceStore(os.getenv("EVAL_STORE_DIR", ".eval_store"))
     gateway = llm_gateway or LLMGateway()
+    verifier = token_verifier or TokenVerifier()
+    dataset_dirs = dataset_dirs_override or ALLOWED_DATASET_DIRS
     env_holder: dict[str, LocalRAGEnvironment | None] = {"rag_env": rag_env}
 
+    shared_crm_adapter = ITCRMMockAPIAdapter()
+    shared_crm_adapter.setup({})
+    exec_approved_tool = approval_executor or _default_it_crm_approval_executor(shared_crm_adapter)
+
+    def get_principal(
+        authorization: str | None = Header(default=None),
+    ) -> VerifiedPrincipal:
+        try:
+            return verifier.verify_bearer_header(authorization)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    principal_dep = Depends(get_principal)
+
+    def _require_roles(principal: VerifiedPrincipal, roles: set[str]) -> None:
+        try:
+            require_any_role(principal, roles)
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
     def _get_rag_bundle(version: str):
+        validated = validate_version_id(version)
         if rag_bundle_override is not None:
             return rag_bundle_override
-        return load_agent_bundle(version=version)
+        return load_agent_bundle(version=validated)
 
     def _get_it_crm_bundle(version: str):
+        validated = validate_version_id(version)
         if it_crm_bundle_override is not None:
             return it_crm_bundle_override
-        return load_it_crm_bundle(version=version)
+        return load_it_crm_bundle(version=validated)
 
     def _get_rag_env(version: str) -> LocalRAGEnvironment:
         if env_holder["rag_env"] is not None:
@@ -152,10 +233,13 @@ def create_app(
             "traces_count": len(store.list_traces(limit=1000)),
             "pending_regressions": len(store.list_regression_candidates(include_promoted=False)),
             "pending_calibrations": len(store.list_calibration_items(status="pending")),
+            "pending_approvals": len(store.list_approvals(status="pending")),
         }
 
     @app.get("/api/agents")
-    async def list_agents() -> dict[str, Any]:
+    async def list_agents(
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
         agents_info = []
         for loader in (_get_rag_bundle, _get_it_crm_bundle):
             bundle = loader("v1")
@@ -169,36 +253,40 @@ def create_app(
                     "verifiers": [v.model_dump(mode="json") for v in bundle.verifiers],
                 }
             )
-        return {"agents": agents_info}
+        return {"agents": agents_info, "actor": principal.user_id}
 
     @app.post("/api/chat/rag")
     async def chat_rag(
         req: RAGChatRequest,
-        x_user_id: str | None = Header(default=None),
-        x_user_roles: str | None = Header(default=None),
+        principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        bundle = _get_rag_bundle(req.version)
+        try:
+            bundle = _get_rag_bundle(req.version)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         env = _get_rag_env(req.version)
-        u_ctx = _resolve_user_context(
-            body_user_id=req.user_id,
-            body_roles=req.roles,
-            header_user_id=x_user_id,
-            header_roles=x_user_roles,
-            default_roles=["internal"],
-        )
+        u_ctx = principal.to_user_context()
         filters = RetrievalFilter(
             departments=[req.department] if req.department else None,
             include_deprecated=True if req.include_deprecated else None,
         )
         agent = RAGGeneratorAgent(rag_env=env, bundle=bundle, llm_gateway=gateway)
 
-        if not req.gated:
+        # Ungated mode is NEVER client-controllable; allowed only via dev env var + admin role
+        allow_ungated_dev = (
+            os.getenv("EVAL_ALLOW_UNGATED_DEV", "").lower() == "true"
+            and "admin" in {r.lower() for r in principal.roles}
+        )
+        if allow_ungated_dev:
             exec_bundle = await agent.execute_bundle(
                 req.query,
                 user_context=u_ctx,
                 filters=filters,
                 environment="production",
             )
+            exec_bundle.assurance_level = "degraded"
+            exec_bundle.degraded_reasons.append("ungated_dev_env_override")
             store.save_trace(exec_bundle)
             return {
                 "trace_id": exec_bundle.trace_id,
@@ -206,6 +294,7 @@ def create_app(
                 "answer": exec_bundle.output,
                 "fallback_triggered": False,
                 "retries_used": 0,
+                "assurance_level": exec_bundle.assurance_level,
                 "citations": exec_bundle.domain_artifacts.get("citations", []),
                 "latency_ms": exec_bundle.latency_ms,
                 "evaluation": None,
@@ -241,6 +330,8 @@ def create_app(
             "answer": outcome.delivered_output,
             "fallback_triggered": outcome.fallback_triggered,
             "retries_used": outcome.retries_used,
+            "assurance_level": outcome.bundle.assurance_level,
+            "degraded_reasons": outcome.bundle.degraded_reasons,
             "citations": outcome.bundle.domain_artifacts.get("citations", []),
             "latency_ms": outcome.bundle.latency_ms,
             "evaluation": latest_eval.model_dump(mode="json"),
@@ -249,18 +340,15 @@ def create_app(
     @app.post("/api/agents/it-crm/run")
     async def run_it_crm(
         req: ITCRMRunRequest,
-        x_user_id: str | None = Header(default=None),
-        x_user_roles: str | None = Header(default=None),
+        principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        bundle = _get_it_crm_bundle(req.version)
+        try:
+            bundle = _get_it_crm_bundle(req.version)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         domain_cfg = parse_it_crm_domain_config(bundle)
-        u_ctx = _resolve_user_context(
-            body_user_id=req.user_id,
-            body_roles=req.roles,
-            header_user_id=x_user_id,
-            header_roles=x_user_roles,
-            default_roles=["support_tier1"],
-        )
+        u_ctx = principal.to_user_context()
         registry = build_it_crm_verifier_registry(gateway, bundle)
         engine = VerifierEngine(registry, trace_store=store)
         gate = OnlineGateMiddleware(engine, store)
@@ -300,6 +388,7 @@ def create_app(
             "hitl_escalated": outcome.bundle.hitl_escalated,
             "fallback_triggered": outcome.fallback_triggered,
             "retries_used": outcome.retries_used,
+            "assurance_level": outcome.bundle.assurance_level,
             "tool_calls": [tc.model_dump(mode="json") for tc in outcome.bundle.tool_calls],
             "final_env_state": outcome.bundle.final_env_state,
             "evaluation": latest_eval.model_dump(mode="json"),
@@ -309,7 +398,9 @@ def create_app(
     async def list_traces(
         agent_version: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
+        principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "approver", "admin"})
         traces = store.list_traces(agent_version=agent_version, limit=limit)
         items = []
         for t in traces:
@@ -329,6 +420,7 @@ def create_app(
                     "retry_count": t.retry_count,
                     "fallback_triggered": t.fallback_triggered,
                     "hitl_escalated": t.hitl_escalated,
+                    "assurance_level": t.assurance_level,
                     "cumulative_reward": latest.cumulative_reward if latest else None,
                     "stage": latest.stage if latest else None,
                     "alerts": latest.alerts if latest else [],
@@ -337,7 +429,11 @@ def create_app(
         return {"traces": items}
 
     @app.get("/api/traces/{trace_id}")
-    async def get_trace_detail(trace_id: str) -> dict[str, Any]:
+    async def get_trace_detail(
+        trace_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "approver", "admin"})
         trace = store.get_trace(trace_id)
         if trace is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
@@ -348,7 +444,11 @@ def create_app(
         }
 
     @app.get("/api/regressions")
-    async def list_regressions(include_promoted: bool = False) -> dict[str, Any]:
+    async def list_regressions(
+        include_promoted: bool = False,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
         cands = store.list_regression_candidates(include_promoted=include_promoted)
         return {"candidates": [c.model_dump(mode="json") for c in cands]}
 
@@ -356,20 +456,34 @@ def create_app(
     async def promote_regression(
         candidate_id: str,
         req: PromoteRegressionRequest | None = None,
+        principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        target = (
-            Path(req.target_jsonl)
-            if req and req.target_jsonl
-            else DEFAULT_DATASETS_DIR / "failures.jsonl"
-        )
+        _require_roles(principal, {"reviewer", "admin"})
+        body = req or PromoteRegressionRequest()
+        base_dir = dataset_dirs.get(body.agent_id)
+        if base_dir is None or body.split not in ALLOWED_PROMOTE_SPLITS:
+            raise HTTPException(status_code=400, detail="Unsupported agent_id or dataset split.")
+        target = (base_dir.resolve() / f"{body.split}.jsonl").resolve()
+        if target.parent != base_dir.resolve():
+            raise HTTPException(status_code=400, detail="Invalid dataset destination.")
         try:
-            promoted = store.promote_regression_candidate_to_jsonl(candidate_id, target)
+            promoted = store.promote_regression_candidate_to_jsonl(
+                candidate_id, target, actor_id=principal.user_id
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"promoted": promoted.model_dump(mode="json"), "target_jsonl": str(target)}
+        return {
+            "promoted": promoted.model_dump(mode="json"),
+            "target_jsonl": str(target),
+            "actor_id": principal.user_id,
+        }
 
     @app.get("/api/calibration")
-    async def list_calibration(status: str | None = Query(default=None)) -> dict[str, Any]:
+    async def list_calibration(
+        status: str | None = Query(default=None),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
         items = store.list_calibration_items(status=status)
         agreement = store.compute_judge_human_agreement()
         return {
@@ -381,22 +495,83 @@ def create_app(
     async def review_calibration(
         audit_id: str,
         req: HumanCalibrationReviewRequest,
+        principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
         try:
             updated = store.record_human_calibration(
                 audit_id,
                 human_scores=req.human_scores,
                 reviewer_notes=req.reviewer_notes,
+                actor_id=principal.user_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {
             "item": updated.model_dump(mode="json"),
             "agreement": store.compute_judge_human_agreement(),
+            "actor_id": principal.user_id,
         }
 
+    @app.get("/api/approvals")
+    async def list_approvals(
+        status: str | None = Query(default=None),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"approver", "admin"})
+        approvals = store.list_approvals(status=status)
+        return {"approvals": [a.model_dump(mode="json") for a in approvals]}
+
+    @app.post("/api/approvals/{approval_id}/decide")
+    async def decide_approval(
+        approval_id: str,
+        req: ApprovalDecisionRequest,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"approver", "admin"})
+        try:
+            decided = store.decide_approval(
+                approval_id,
+                approver_id=principal.user_id,
+                decision=req.decision,
+                notes=req.notes,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if decided.status == "approved":
+            try:
+                exec_result = exec_approved_tool(decided)
+                decided = store.mark_approval_executed(
+                    approval_id,
+                    actor_id=principal.user_id,
+                    result=exec_result,
+                )
+            except Exception as exc:
+                store.log_audit_event(
+                    "hitl_approval_execution_failed",
+                    {
+                        "approval_id": approval_id,
+                        "actor_id": principal.user_id,
+                        "error": str(exc),
+                    },
+                )
+                raise HTTPException(
+                    status_code=500, detail=f"Approved action execution failed: {exc}"
+                ) from exc
+
+        return {"approval": decided.model_dump(mode="json"), "actor_id": principal.user_id}
+
     @app.get("/api/audit-events")
-    async def list_audit_events(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+    async def list_audit_events(
+        limit: int = Query(default=50, ge=1, le=500),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
         if not store.audit_log_path.exists():
             return {"events": []}
         lines = store.audit_log_path.read_text(encoding="utf-8").splitlines()

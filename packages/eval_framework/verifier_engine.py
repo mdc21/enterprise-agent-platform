@@ -1,9 +1,12 @@
-"""Async Verifier Engine with activation conditions, timeout fail-safe, and reward math.
+"""Async Verifier Engine with fail-closed semantics, degraded-assurance tracking, and reward math.
 
-Implements:
+Implements Phase 3.5 Wave 1:
 - Verifier contract: should_run(bundle) -> bool, evaluate(bundle, spec) -> VerifierResult
-- Weighted cumulative reward: Reward = Sum(Wi * Si) / Sum(Wi), excluding inactive verifiers
-- Blocking timeout fail-safe: falls back to deterministic checks + logs `verifier_timeout` alert
+- Fail-closed by default: errors/timeouts are NOT silently skipped unless explicitly
+  configured (`on_error` / `on_timeout` = `degrade` | `fail_open`) on non-pre-action checks
+- Pre-Action verifiers are ALWAYS fail-closed regardless of YAML configuration
+- Any degraded path visibly marks `assurance_level="degraded"` + `degraded_reasons` on trace & eval
+- Weighted cumulative reward: Reward = Sum(Wi * Si) / Sum(Wi) over active verifiers
 - Cross-Model Isolation enforcement between generator and LLM-as-a-judge verifiers
 """
 
@@ -15,11 +18,13 @@ import time
 from abc import ABC, abstractmethod
 from typing import Literal
 
-from eval_framework.llm_gateway import assert_cross_model_isolation
+from eval_framework.llm_gateway import CircuitOpenError, assert_cross_model_isolation
 from eval_framework.schemas import (
     AgentBundle,
+    AssuranceLevel,
     EvaluationRecord,
     ExecutionBundle,
+    FailMode,
     VerifierKind,
     VerifierMode,
     VerifierResult,
@@ -66,12 +71,13 @@ class VerifierRegistry:
 
 
 def compute_cumulative_reward(results: list[VerifierResult]) -> tuple[float, float]:
-    """Compute normalized weighted average over active verifiers only (Functional Spec Sec 5).
+    """Compute normalized weighted average over active verifiers.
 
-    Reward = Sum(Wi * Si) / Sum(Wi), excluding skipped or timed-out verifiers.
-    Returns (cumulative_reward, active_weight_sum).
+    - Conditionally skipped verifiers (`skipped=True` and not `errored`) are excluded.
+    - Explicitly degraded/fail-open timed-out verifiers (`skipped=True`) are excluded.
+    - Fail-closed errored verifiers (`skipped=False, errored=True`) stay in the denominator at 0.0.
     """
-    active = [r for r in results if not r.skipped and not r.timed_out and r.weight > 0.0]
+    active = [r for r in results if not r.skipped and r.weight > 0.0]
     weight_sum = sum(r.weight for r in active)
     if weight_sum <= 0.0:
         return 1.0, 0.0
@@ -81,7 +87,7 @@ def compute_cumulative_reward(results: list[VerifierResult]) -> tuple[float, flo
 
 
 class VerifierEngine:
-    """Executes verifiers concurrently with activation checks, timeouts, and reward math."""
+    """Executes verifiers concurrently with fail-closed defaults, activation checks, and reward math."""
 
     def __init__(
         self,
@@ -114,14 +120,23 @@ class VerifierEngine:
                 enforce=True,
             )
 
+    def _effective_fail_mode(self, spec: VerifierSpec, configured: FailMode) -> FailMode:
+        # Pre-Action verifiers are ALWAYS fail-closed regardless of YAML config
+        if spec.mode == "pre_action":
+            return "fail_closed"
+        return configured
+
     async def _run_one(
         self,
         verifier: Verifier,
         spec: VerifierSpec,
         bundle: ExecutionBundle,
         timeout_seconds: float | None,
-    ) -> tuple[VerifierResult, list[str]]:
+    ) -> tuple[VerifierResult, list[str], list[str]]:
+        """Execute a single verifier, returning (result, alerts, degraded_reasons)."""
         alerts: list[str] = []
+        degraded_reasons: list[str] = []
+
         if not verifier.should_run(bundle):
             return (
                 VerifierResult(
@@ -130,12 +145,14 @@ class VerifierEngine:
                     score=1.0,
                     passed=True,
                     explanation="Skipped: activation condition not met.",
+                    reason_code="OK",
                     latency_ms=0.0,
                     skipped=True,
                     weight=spec.weight,
                     threshold=spec.threshold,
                 ),
                 alerts,
+                degraded_reasons,
             )
 
         t0 = time.perf_counter()
@@ -149,83 +166,153 @@ class VerifierEngine:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             score = max(0.0, min(1.0, float(result.score)))
             passed = bool(result.passed and score >= spec.threshold)
+            reason_code = result.reason_code or ("OK" if passed else "VERIFICATION_FAILED")
             normalized = result.model_copy(
                 update={
                     "mode": spec.mode,
                     "score": round(score, 4),
                     "passed": passed,
+                    "reason_code": reason_code,
                     "weight": spec.weight,
                     "threshold": spec.threshold,
                     "latency_ms": round(result.latency_ms or elapsed_ms, 2),
                 }
             )
-            return normalized, alerts
+            return normalized, alerts, degraded_reasons
 
         except asyncio.TimeoutError:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            fail_mode = self._effective_fail_mode(spec, spec.on_timeout)
             alert = f"verifier_timeout:{spec.verifier_id}"
             alerts.append(alert)
-            logger.warning(
-                "Blocking verifier %s timed out after %.1fms; falling back to deterministic checks.",
-                spec.verifier_id,
-                elapsed_ms,
-            )
+
             if self.trace_store is not None:
                 self.trace_store.log_audit_event(
                     "verifier_timeout",
                     {
                         "trace_id": bundle.trace_id,
                         "verifier_id": spec.verifier_id,
+                        "fail_mode": fail_mode,
                         "timeout_ms": round((timeout_seconds or 0.0) * 1000.0, 1),
                         "elapsed_ms": round(elapsed_ms, 2),
                     },
                 )
+
+            if fail_mode == "fail_closed":
+                logger.warning(
+                    "Verifier %s timed out after %.1fms (fail_closed).",
+                    spec.verifier_id,
+                    elapsed_ms,
+                )
+                return (
+                    VerifierResult(
+                        verifier_id=spec.verifier_id,
+                        mode=spec.mode,
+                        score=0.0,
+                        passed=False,
+                        explanation=(
+                            f"verifier_timeout (fail_closed): exceeded "
+                            f"{int((timeout_seconds or 0) * 1000)}ms budget."
+                        ),
+                        reason_code="VERIFIER_TIMEOUT",
+                        latency_ms=round(elapsed_ms, 2),
+                        skipped=False,
+                        timed_out=True,
+                        errored=True,
+                        weight=spec.weight,
+                        threshold=spec.threshold,
+                    ),
+                    alerts,
+                    degraded_reasons,
+                )
+
+            # Explicit degrade or fail_open path: visibly record degraded assurance
+            degraded_reasons.append(f"verifier_timeout:{spec.verifier_id}:{fail_mode}")
+            logger.warning(
+                "Verifier %s timed out after %.1fms (%s); recording degraded assurance.",
+                spec.verifier_id,
+                elapsed_ms,
+                fail_mode,
+            )
             return (
                 VerifierResult(
                     verifier_id=spec.verifier_id,
                     mode=spec.mode,
                     score=0.0,
-                    passed=True,  # Fail-safe: do not crash chat; deterministic checks decide
+                    passed=True,
                     explanation=(
-                        f"verifier_timeout: exceeded {int((timeout_seconds or 0) * 1000)}ms "
-                        "blocking budget; fell back to deterministic verifiers."
+                        f"verifier_timeout ({fail_mode}): exceeded "
+                        f"{int((timeout_seconds or 0) * 1000)}ms budget; fell back to deterministic checks."
                     ),
+                    reason_code="VERIFIER_TIMEOUT",
                     latency_ms=round(elapsed_ms, 2),
                     skipped=True,
                     timed_out=True,
+                    errored=False,
                     weight=spec.weight,
                     threshold=spec.threshold,
                 ),
                 alerts,
+                degraded_reasons,
             )
 
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            alert = f"verifier_error:{spec.verifier_id}"
+            fail_mode = self._effective_fail_mode(spec, spec.on_error)
+            is_circuit = isinstance(exc, CircuitOpenError)
+            reason_code = "CIRCUIT_OPEN" if is_circuit else "VERIFIER_ERROR"
+            alert = f"{'circuit_open' if is_circuit else 'verifier_error'}:{spec.verifier_id}"
             alerts.append(alert)
-            logger.exception("Verifier %s raised an unexpected error", spec.verifier_id)
+            logger.exception("Verifier %s raised an unexpected error (%s)", spec.verifier_id, fail_mode)
+
             if self.trace_store is not None:
                 self.trace_store.log_audit_event(
                     "verifier_error",
                     {
                         "trace_id": bundle.trace_id,
                         "verifier_id": spec.verifier_id,
+                        "fail_mode": fail_mode,
+                        "reason_code": reason_code,
                         "error": str(exc),
                     },
                 )
+
+            if fail_mode == "fail_closed":
+                return (
+                    VerifierResult(
+                        verifier_id=spec.verifier_id,
+                        mode=spec.mode,
+                        score=0.0,
+                        passed=False,
+                        explanation=f"Verifier error ({type(exc).__name__}, fail_closed): {exc}",
+                        reason_code=reason_code,
+                        latency_ms=round(elapsed_ms, 2),
+                        skipped=False,
+                        errored=True,
+                        weight=spec.weight,
+                        threshold=spec.threshold,
+                    ),
+                    alerts,
+                    degraded_reasons,
+                )
+
+            degraded_reasons.append(f"{reason_code.lower()}:{spec.verifier_id}:{fail_mode}")
             return (
                 VerifierResult(
                     verifier_id=spec.verifier_id,
                     mode=spec.mode,
                     score=0.0,
-                    passed=False,
-                    explanation=f"Verifier error ({type(exc).__name__}): {exc}",
+                    passed=True,
+                    explanation=f"Verifier error ({type(exc).__name__}, {fail_mode}): {exc}",
+                    reason_code=reason_code,
                     latency_ms=round(elapsed_ms, 2),
                     skipped=True,
+                    errored=True,
                     weight=spec.weight,
                     threshold=spec.threshold,
                 ),
                 alerts,
+                degraded_reasons,
             )
 
     async def evaluate_stage(
@@ -262,17 +349,35 @@ class VerifierEngine:
         raw_outcomes = await asyncio.gather(*tasks) if tasks else []
         results: list[VerifierResult] = list(extra_results or [])
         alerts: list[str] = list(missing_alerts)
-        for res, res_alerts in raw_outcomes:
+        degraded_reasons: list[str] = []
+        for res, res_alerts, res_degraded in raw_outcomes:
             results.append(res)
             alerts.extend(res_alerts)
+            degraded_reasons.extend(res_degraded)
 
         reward, active_weight = compute_cumulative_reward(results)
+        has_verifier_errors = any(r.errored for r in results)
+
         blocking_results = [
-            r
-            for r in results
-            if r.mode in ("pre_action", "pre_delivery") and not r.skipped and not r.timed_out
+            r for r in results if r.mode in ("pre_action", "pre_delivery") and not r.skipped
         ]
         passed_all_blocking = all(r.passed for r in blocking_results)
+
+        # Compute assurance_level and propagate degraded/failed_closed state onto ExecutionBundle
+        assurance_level: AssuranceLevel = "full"
+        if any(r.errored and not r.passed for r in results):
+            assurance_level = "failed_closed"
+        elif degraded_reasons:
+            assurance_level = "degraded"
+
+        if assurance_level == "failed_closed":
+            bundle.assurance_level = "failed_closed"
+        elif assurance_level == "degraded" and bundle.assurance_level == "full":
+            bundle.assurance_level = "degraded"
+
+        for reason in degraded_reasons:
+            if reason not in bundle.degraded_reasons:
+                bundle.degraded_reasons.append(reason)
 
         return EvaluationRecord(
             trace_id=bundle.trace_id,
@@ -284,4 +389,7 @@ class VerifierEngine:
             active_weight_sum=active_weight,
             alerts=alerts,
             passed_all_blocking=passed_all_blocking,
+            assurance_level=assurance_level,
+            degraded_reasons=degraded_reasons,
+            has_verifier_errors=has_verifier_errors,
         )

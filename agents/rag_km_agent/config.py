@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from eval_framework.auth import validate_version_id
 from eval_framework.schemas import AgentBundle
 
 AGENT_ROOT = Path(__file__).resolve().parent
@@ -91,7 +92,10 @@ def load_agent_bundle(
     version: str = "v1",
     versions_dir: Path | None = None,
 ) -> AgentBundle:
-    """Load an immutable canonical AgentBundle from versions/<version>/."""
-    base_dir = versions_dir or DEFAULT_VERSIONS_DIR
-    bundle_dir = Path(version) if Path(version).is_dir() else base_dir / version
+    """Load an immutable canonical AgentBundle from versions/<version>/ (strict ^v\\d+$ check)."""
+    validated_version = validate_version_id(version)
+    base_dir = (versions_dir or DEFAULT_VERSIONS_DIR).resolve()
+    bundle_dir = (base_dir / validated_version).resolve()
+    if bundle_dir.parent != base_dir:
+        raise ValueError(f"Version path traversal blocked: '{version}'")
     return AgentBundle.from_dir(bundle_dir)

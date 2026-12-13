@@ -10,14 +10,16 @@ import json
 import random
 import sqlite3
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from eval_framework.pii_redactor import PIIRedactor
 from eval_framework.schemas import (
     CalibrationAuditItem,
     EvaluationRecord,
     ExecutionBundle,
+    HITLApprovalRecord,
     RegressionCandidate,
     utc_now_iso,
 )
@@ -74,8 +76,43 @@ class TraceStore(ABC):
         audit_id: str,
         human_scores: dict[str, float],
         reviewer_notes: str = "",
+        *,
+        actor_id: str = "system",
     ) -> CalibrationAuditItem:
         """Record domain expert scores for judge-to-human agreement analysis."""
+
+    @abstractmethod
+    def create_approval(self, record: HITLApprovalRecord) -> str:
+        """Persist a pending HITL approval record."""
+
+    @abstractmethod
+    def get_approval(self, approval_id: str) -> HITLApprovalRecord | None:
+        """Fetch an approval record by approval_id."""
+
+    @abstractmethod
+    def list_approvals(self, *, status: str | None = None) -> list[HITLApprovalRecord]:
+        """List HITL approval records (optionally filtered by status)."""
+
+    @abstractmethod
+    def decide_approval(
+        self,
+        approval_id: str,
+        *,
+        approver_id: str,
+        decision: Literal["approved", "rejected"],
+        notes: str = "",
+    ) -> HITLApprovalRecord:
+        """Approve or reject a pending HITL request enforcing four-eyes separation."""
+
+    @abstractmethod
+    def mark_approval_executed(
+        self,
+        approval_id: str,
+        *,
+        actor_id: str,
+        result: Any,
+    ) -> HITLApprovalRecord:
+        """Record exactly-once execution of an approved HITL action."""
 
     @abstractmethod
     def log_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -159,6 +196,23 @@ class SQLiteTraceStore(TraceStore):
                     status TEXT NOT NULL DEFAULT 'pending',
                     payload_json TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    trace_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    agent_version TEXT NOT NULL,
+                    requester_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT,
+                    decided_by TEXT,
+                    executed_at TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
 
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -391,6 +445,8 @@ class SQLiteTraceStore(TraceStore):
         self,
         candidate_id: str,
         target_jsonl: Path | str,
+        *,
+        actor_id: str = "system",
     ) -> RegressionCandidate:
         """Promote a redacted regression candidate into an offline dataset JSONL file."""
         with self._connect() as conn:
@@ -427,7 +483,11 @@ class SQLiteTraceStore(TraceStore):
 
         self.log_audit_event(
             "regression_candidate_promoted",
-            {"candidate_id": candidate_id, "target_jsonl": str(out_path)},
+            {
+                "candidate_id": candidate_id,
+                "target_jsonl": str(out_path),
+                "actor_id": actor_id,
+            },
         )
         return updated
 
@@ -452,6 +512,8 @@ class SQLiteTraceStore(TraceStore):
         audit_id: str,
         human_scores: dict[str, float],
         reviewer_notes: str = "",
+        *,
+        actor_id: str = "system",
     ) -> CalibrationAuditItem:
         with self._connect() as conn:
             row = conn.execute(
@@ -475,7 +537,178 @@ class SQLiteTraceStore(TraceStore):
             )
         self.log_audit_event(
             "calibration_reviewed",
-            {"audit_id": audit_id, "human_scores": human_scores},
+            {"audit_id": audit_id, "actor_id": actor_id, "human_scores": human_scores},
+        )
+        return updated
+
+    def create_approval(self, record: HITLApprovalRecord) -> str:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO approvals (
+                    approval_id, trace_id, agent_id, agent_version, requester_id,
+                    tool_name, idempotency_key, status, created_at, decided_at,
+                    decided_by, executed_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.approval_id,
+                    record.trace_id,
+                    record.agent_id,
+                    record.agent_version,
+                    record.requester_id,
+                    record.tool_name,
+                    record.idempotency_key,
+                    record.status,
+                    record.created_at,
+                    record.decided_at,
+                    record.decided_by,
+                    record.executed_at,
+                    record.model_dump_json(),
+                ),
+            )
+        self.log_audit_event(
+            "hitl_approval_created",
+            {
+                "approval_id": record.approval_id,
+                "trace_id": record.trace_id,
+                "requester_id": record.requester_id,
+                "tool_name": record.tool_name,
+                "idempotency_key": record.idempotency_key,
+                "reason_code": record.reason_code,
+            },
+        )
+        return record.approval_id
+
+    def get_approval(self, approval_id: str) -> HITLApprovalRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return HITLApprovalRecord.model_validate_json(row["payload_json"])
+
+    def list_approvals(self, *, status: str | None = None) -> list[HITLApprovalRecord]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT payload_json FROM approvals WHERE status = ? ORDER BY created_at DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM approvals ORDER BY created_at DESC"
+                ).fetchall()
+        return [HITLApprovalRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    def decide_approval(
+        self,
+        approval_id: str,
+        *,
+        approver_id: str,
+        decision: Literal["approved", "rejected"],
+        notes: str = "",
+    ) -> HITLApprovalRecord:
+        record = self.get_approval(approval_id)
+        if record is None:
+            raise KeyError(f"Approval record not found: {approval_id}")
+
+        if record.status != "pending":
+            raise ValueError(
+                f"Approval '{approval_id}' is already '{record.status}' and cannot be re-decided."
+            )
+
+        # Expiration check
+        if record.expires_at:
+            exp_dt = datetime.fromisoformat(record.expires_at)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp_dt:
+                expired = record.model_copy(update={"status": "expired", "decided_at": utc_now_iso()})
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE approvals SET status = 'expired', decided_at = ?, payload_json = ? "
+                        "WHERE approval_id = ?",
+                        (expired.decided_at, expired.model_dump_json(), approval_id),
+                    )
+                self.log_audit_event(
+                    "hitl_approval_expired",
+                    {"approval_id": approval_id, "actor_id": approver_id},
+                )
+                raise ValueError(f"Approval '{approval_id}' has expired.")
+
+        # Four-eyes separation: requester CANNOT approve their own halted action
+        if approver_id.strip().lower() == record.requester_id.strip().lower():
+            raise PermissionError(
+                f"Four-eyes violation: approver '{approver_id}' cannot decide their own "
+                f"approval request '{approval_id}'."
+            )
+
+        now_iso = utc_now_iso()
+        updated = record.model_copy(
+            update={
+                "status": decision,
+                "decided_at": now_iso,
+                "decided_by": approver_id,
+                "decision_notes": notes,
+            }
+        )
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, payload_json = ? "
+                "WHERE approval_id = ?",
+                (decision, now_iso, approver_id, updated.model_dump_json(), approval_id),
+            )
+        self.log_audit_event(
+            f"hitl_approval_{decision}",
+            {
+                "approval_id": approval_id,
+                "actor_id": approver_id,
+                "requester_id": record.requester_id,
+                "tool_name": record.tool_name,
+                "notes": notes,
+            },
+        )
+        return updated
+
+    def mark_approval_executed(
+        self,
+        approval_id: str,
+        *,
+        actor_id: str,
+        result: Any,
+    ) -> HITLApprovalRecord:
+        record = self.get_approval(approval_id)
+        if record is None:
+            raise KeyError(f"Approval record not found: {approval_id}")
+        if record.status != "approved":
+            raise ValueError(
+                f"Cannot execute approval '{approval_id}' with status '{record.status}'."
+            )
+        if record.executed_at is not None:
+            raise ValueError(
+                f"Approval '{approval_id}' has already been executed at {record.executed_at}."
+            )
+
+        now_iso = utc_now_iso()
+        updated = record.model_copy(
+            update={"executed_at": now_iso, "execution_result": result}
+        )
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE approvals SET executed_at = ?, payload_json = ? WHERE approval_id = ?",
+                (now_iso, updated.model_dump_json(), approval_id),
+            )
+        self.log_audit_event(
+            "hitl_approval_executed",
+            {
+                "approval_id": approval_id,
+                "actor_id": actor_id,
+                "tool_name": record.tool_name,
+                "idempotency_key": record.idempotency_key,
+            },
         )
         return updated
 

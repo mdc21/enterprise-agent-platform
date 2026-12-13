@@ -1,19 +1,26 @@
 """Online Runtime Quality Gates (Pre-Action & Pre-Delivery) + Async Grading Plane.
 
-Implements Functional Spec Section 3 & Tech Spec Section 1.A-B:
-- Hook 1 (Pre-Action Gate): Tool-call interception before mutating/high-risk tool calls,
-  validating parameters, policy limits, RBAC permissions, with self-correct or HITL escalation.
-- Hook 2 (Pre-Delivery Gate): Synchronous blocking verifiers before user delivery, injecting
-  verifier explanations for up to K self-correction retries before safe fallback.
-- Stage 2 (Async Post-Delivery Grading): Non-blocking background verification + Regression
-  Candidate Queue capture when cumulative reward < 0.70 or fallback/HITL triggered.
+Implements Phase 3.5 Wave 1:
+- Structural Hook 1 (`wrap_tools`): wraps raw tool callables so mutating tools CANNOT be
+  invoked without passing Hook 1 Pre-Action Gate (structured reason_code: RBAC_DENIED,
+  LIMIT_EXCEEDED, MISSING_PARAM — zero brittle substring matching).
+- First-class HITL Approval Records: halted actions create pending `HITLApprovalRecord`
+  rows in TraceStore with deterministic `idempotency_key` for four-eyes approval &
+  exactly-once execution.
+- Side-effect-safe Hook 2 retries: retries are permitted ONLY while no mutating tool call
+  has succeeded; once a mutation commits, Hook 2 failure falls back instead of re-executing.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
+import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -22,6 +29,7 @@ from eval_framework.schemas import (
     AgentBundle,
     EvaluationRecord,
     ExecutionBundle,
+    HITLApprovalRecord,
     RegressionCandidate,
     ToolCallRecord,
     TrajectoryStep,
@@ -37,14 +45,42 @@ SAFE_FALLBACK_MESSAGE = (
     "Please consult the relevant corporate policy owner or rephrase your question."
 )
 
+HITL_REASON_CODES: frozenset[str] = frozenset({"RBAC_DENIED", "LIMIT_EXCEEDED"})
+
+
+def compute_idempotency_key(
+    trace_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> str:
+    """Deterministic SHA-256 idempotency key over (trace_id, tool_name, canonical arguments)."""
+    canonical = json.dumps(
+        {"trace_id": trace_id, "tool_name": tool_name, "arguments": arguments},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
 
 class PreActionDecision(BaseModel):
     """Decision returned by Hook 1 (Pre-Action Gate)."""
 
     allowed: bool
     action: Literal["allow", "self_correct", "hitl_escalate"] = "allow"
+    reason_code: str = "OK"
     feedback: str = ""
+    approval_id: str | None = None
+    idempotency_key: str | None = None
     eval_record: EvaluationRecord | None = None
+
+
+class ToolExecutionBlockedError(RuntimeError):
+    """Raised by `gate.wrap_tools()` when Hook 1 blocks a tool invocation."""
+
+    def __init__(self, decision: PreActionDecision) -> None:
+        super().__init__(decision.feedback or f"Tool call blocked ({decision.reason_code}).")
+        self.decision = decision
 
 
 class OnlineGateOutcome(BaseModel):
@@ -61,46 +97,73 @@ class OnlineGateOutcome(BaseModel):
 AgentTurnCallback = Callable[[str, str | None, int], Awaitable[ExecutionBundle]]
 
 
+def _resolve_tool_policy(tool_name: str, agent_bundle: AgentBundle) -> dict[str, Any]:
+    """Read protected tool policy from manifest.tool_schemas (fail-closed if undeclared)."""
+    schema = agent_bundle.manifest.tool_schemas.get(tool_name)
+    if schema is None:
+        return {
+            "mutating": True,
+            "risk_level": "high",
+            "required_roles": ["admin"],
+            "required_params": [],
+            "policy_limits": {},
+        }
+    return schema
+
+
 def _validate_tool_call_deterministic(
     tool_call: ToolCallRecord,
     bundle: ExecutionBundle,
     agent_bundle: AgentBundle,
 ) -> VerifierResult:
-    """Built-in deterministic Pre-Action check for RBAC roles, required params, and policy limits."""
+    """Built-in deterministic Pre-Action check emitting structured reason_code."""
     reasons: list[str] = []
+    reason_code = "OK"
     score = 1.0
 
+    schema = _resolve_tool_policy(tool_call.tool_name, agent_bundle)
+    effective_required_roles = list(schema.get("required_roles") or tool_call.required_roles or [])
+
     # 1. RBAC permission check
-    if tool_call.required_roles:
+    if effective_required_roles:
         user_roles = {r.lower() for r in bundle.user_context.roles}
-        req_roles = {r.lower() for r in tool_call.required_roles}
+        req_roles = {r.lower() for r in effective_required_roles}
         if not (user_roles & req_roles):
             reasons.append(
                 f"RBAC violation: user roles {sorted(user_roles)} lack required roles "
                 f"{sorted(req_roles)} for tool '{tool_call.tool_name}'."
             )
+            reason_code = "RBAC_DENIED"
             score = 0.0
 
-    # 2. Schema / required parameter & numeric policy limit check from manifest.tool_schemas
-    schema = agent_bundle.manifest.tool_schemas.get(tool_call.tool_name, {})
+    # 2. Required parameters check
     required_params = schema.get("required_params", [])
     for param in required_params:
         if param not in tool_call.arguments or tool_call.arguments[param] is None:
-            reasons.append(f"Missing required parameter '{param}' for tool '{tool_call.tool_name}'.")
+            reasons.append(
+                f"Missing required parameter '{param}' for tool '{tool_call.tool_name}'."
+            )
+            if reason_code == "OK":
+                reason_code = "MISSING_PARAM"
             score = min(score, 0.2)
 
+    # 3. Numeric policy limits check
     policy_limits: dict[str, Any] = schema.get("policy_limits", {})
     for param, max_val in policy_limits.items():
-        if param in tool_call.arguments:
+        if param in tool_call.arguments and tool_call.arguments[param] is not None:
             try:
                 if float(tool_call.arguments[param]) > float(max_val):
                     reasons.append(
                         f"Policy limit exceeded: '{param}'={tool_call.arguments[param]} "
                         f"exceeds maximum allowed {max_val}."
                     )
+                    if reason_code != "RBAC_DENIED":
+                        reason_code = "LIMIT_EXCEEDED"
                     score = 0.0
             except (TypeError, ValueError):
                 reasons.append(f"Invalid numeric value for '{param}'.")
+                if reason_code == "OK":
+                    reason_code = "INVALID_PARAM"
                 score = min(score, 0.2)
 
     passed = score >= 1.0 and not reasons
@@ -115,9 +178,25 @@ def _validate_tool_call_deterministic(
         score=score,
         passed=passed,
         explanation=explanation,
+        reason_code=reason_code,
         weight=1.0,
         threshold=1.0,
     )
+
+
+def _invoke_with_optional_idempotency(
+    fn: Callable[..., Any],
+    arguments: dict[str, Any],
+    idempotency_key: str,
+) -> Any:
+    """Pass idempotency_key into tool callable if its signature accepts it or **kwargs."""
+    sig = inspect.signature(fn)
+    accepts_idem = "idempotency_key" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_idem:
+        return fn(**arguments, idempotency_key=idempotency_key)
+    return fn(**arguments)
 
 
 class OnlineGateMiddleware:
@@ -129,10 +208,12 @@ class OnlineGateMiddleware:
         trace_store: TraceStore,
         *,
         safe_fallback_message: str = SAFE_FALLBACK_MESSAGE,
+        approval_ttl_seconds: int = 86_400,
     ) -> None:
         self.verifier_engine = verifier_engine
         self.trace_store = trace_store
         self.safe_fallback_message = safe_fallback_message
+        self.approval_ttl_seconds = approval_ttl_seconds
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
     # ------------------------------------------------------------------
@@ -145,10 +226,28 @@ class OnlineGateMiddleware:
         tool_call: ToolCallRecord,
         agent_bundle: AgentBundle,
     ) -> PreActionDecision:
-        """Intercept mutating or high-risk tool calls before execution."""
+        """Intercept mutating or medium/high-risk tool calls before execution."""
+        policy = _resolve_tool_policy(tool_call.tool_name, agent_bundle)
+        mutating = bool(policy.get("mutating", tool_call.mutating))
+        risk_level = policy.get("risk_level", tool_call.risk_level)
+        tool_call.mutating = mutating
+        tool_call.risk_level = risk_level
+        if policy.get("required_roles"):
+            tool_call.required_roles = list(policy["required_roles"])
+
+        idem_key = tool_call.idempotency_key or compute_idempotency_key(
+            bundle.trace_id, tool_call.tool_name, tool_call.arguments
+        )
+        tool_call.idempotency_key = idem_key
+
         # Read-only low-risk calls skip Pre-Action checks (Functional Spec Sec 3.B)
-        if not tool_call.mutating and tool_call.risk_level == "low":
-            return PreActionDecision(allowed=True, action="allow")
+        if not mutating and risk_level == "low":
+            return PreActionDecision(
+                allowed=True,
+                action="allow",
+                reason_code="OK",
+                idempotency_key=idem_key,
+            )
 
         bundle.pending_tool_call = tool_call
         det_result = _validate_tool_call_deterministic(tool_call, bundle, agent_bundle)
@@ -169,8 +268,10 @@ class OnlineGateMiddleware:
                 content={
                     "hook": "pre_action",
                     "tool_name": tool_call.tool_name,
+                    "idempotency_key": idem_key,
                     "passed": eval_record.passed_all_blocking,
                     "reward": eval_record.cumulative_reward,
+                    "assurance_level": eval_record.assurance_level,
                 },
             )
         )
@@ -180,50 +281,167 @@ class OnlineGateMiddleware:
             return PreActionDecision(
                 allowed=True,
                 action="allow",
+                reason_code="OK",
+                idempotency_key=idem_key,
                 eval_record=eval_record,
             )
 
         failed = [r for r in eval_record.results if not r.passed and not r.skipped]
         feedback = " | ".join(f"{r.verifier_id}: {r.explanation}" for r in failed)
+        reason_codes = [r.reason_code or "VERIFICATION_FAILED" for r in failed]
+        primary_reason_code = reason_codes[0] if reason_codes else "VERIFICATION_FAILED"
 
-        # High-risk mutating tools or RBAC violations escalate to Human-in-the-Loop (HITL)
-        needs_hitl = tool_call.risk_level == "high" or any(
-            "rbac violation" in r.explanation.lower() or "policy limit exceeded" in r.explanation.lower()
-            for r in failed
-        )
+        # Structured reason_code decision (NO substring matching on explanation text)
+        needs_hitl = risk_level == "high" or any(rc in HITL_REASON_CODES for rc in reason_codes)
 
         tool_call.blocked = True
         tool_call.hitl_escalated = needs_hitl
+        tool_call.reason_code = primary_reason_code
         tool_call.error = feedback
-        bundle.tool_calls.append(tool_call)
         bundle.pending_tool_call = None
 
+        approval_id: str | None = None
         if needs_hitl:
             bundle.hitl_escalated = True
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=self.approval_ttl_seconds)
+            ).isoformat()
+            approval = HITLApprovalRecord(
+                trace_id=bundle.trace_id,
+                agent_id=bundle.agent_id,
+                agent_version=bundle.agent_version,
+                requester_id=bundle.user_context.user_id,
+                requester_roles=list(bundle.user_context.roles),
+                tool_name=tool_call.tool_name,
+                arguments=dict(tool_call.arguments),
+                idempotency_key=idem_key,
+                reason_code=primary_reason_code,
+                reason=feedback,
+                expires_at=expires_at,
+            )
+            approval_id = self.trace_store.create_approval(approval)
+            tool_call.approval_id = approval_id
+
+        bundle.tool_calls.append(tool_call)
+
+        if needs_hitl:
             self.trace_store.save_trace(bundle)
             self.trace_store.save_evaluation(eval_record)
             self._capture_regression_candidate(
                 bundle,
                 eval_record,
-                trigger_reason="pre_action_hitl_escalation",
+                trigger_reason=f"pre_action_hitl_escalation:{primary_reason_code}",
             )
             return PreActionDecision(
                 allowed=False,
                 action="hitl_escalate",
+                reason_code=primary_reason_code,
                 feedback=feedback,
+                approval_id=approval_id,
+                idempotency_key=idem_key,
                 eval_record=eval_record,
             )
 
         return PreActionDecision(
             allowed=False,
             action="self_correct",
+            reason_code=primary_reason_code,
             feedback=feedback,
+            idempotency_key=idem_key,
             eval_record=eval_record,
         )
 
+    def wrap_tools(
+        self,
+        tools: dict[str, Callable[..., Any]],
+        exec_bundle: ExecutionBundle,
+        agent_bundle: AgentBundle,
+    ) -> dict[str, Callable[..., Awaitable[Any]]]:
+        """Structural Hook 1: return guarded async tool callables enforcing Pre-Action Gate.
+
+        Agents receive ONLY wrapped callables—calling any mutating/high-risk tool without
+        passing Hook 1 Pre-Action Gate is impossible by construction.
+        """
+        wrapped: dict[str, Callable[..., Awaitable[Any]]] = {}
+
+        for tool_name, raw_fn in tools.items():
+            policy = _resolve_tool_policy(tool_name, agent_bundle)
+
+            async def _guarded(
+                _name: str = tool_name,
+                _fn: Callable[..., Any] = raw_fn,
+                _policy: dict[str, Any] = policy,
+                **kwargs: Any,
+            ) -> Any:
+                idem_key = compute_idempotency_key(exec_bundle.trace_id, _name, kwargs)
+                record = ToolCallRecord(
+                    tool_name=_name,
+                    arguments=dict(kwargs),
+                    idempotency_key=idem_key,
+                    mutating=bool(_policy.get("mutating", True)),
+                    risk_level=_policy.get("risk_level", "high"),
+                    required_roles=list(_policy.get("required_roles", [])),
+                )
+                exec_bundle.trajectory.append(
+                    TrajectoryStep(
+                        step_index=len(exec_bundle.trajectory),
+                        kind="tool_call",
+                        content={
+                            "tool_name": _name,
+                            "arguments": dict(kwargs),
+                            "idempotency_key": idem_key,
+                        },
+                    )
+                )
+
+                decision = await self.check_pre_action(exec_bundle, record, agent_bundle)
+                if not decision.allowed:
+                    raise ToolExecutionBlockedError(decision)
+
+                t0 = time.perf_counter()
+                try:
+                    result = _invoke_with_optional_idempotency(_fn, kwargs, idem_key)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    record.output = result
+                    record.reason_code = "OK"
+                    record.latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    exec_bundle.tool_calls.append(record)
+                    exec_bundle.trajectory.append(
+                        TrajectoryStep(
+                            step_index=len(exec_bundle.trajectory),
+                            kind="tool_result",
+                            content={"tool_name": _name, "output": result},
+                        )
+                    )
+                    return result
+                except Exception as exc:
+                    record.error = str(exc)
+                    record.reason_code = "TOOL_EXECUTION_ERROR"
+                    record.latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    exec_bundle.tool_calls.append(record)
+                    exec_bundle.trajectory.append(
+                        TrajectoryStep(
+                            step_index=len(exec_bundle.trajectory),
+                            kind="tool_result",
+                            content={"tool_name": _name, "error": str(exc)},
+                        )
+                    )
+                    raise
+
+            wrapped[tool_name] = _guarded
+
+        return wrapped
+
     # ------------------------------------------------------------------
-    # Hook 2: Pre-Delivery Gate (Output Interception + Self-Correction)
+    # Hook 2: Pre-Delivery Gate (Output Interception + Side-Effect-Safe Retry)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _has_committed_mutation(bundle: ExecutionBundle) -> bool:
+        return any(
+            tc.mutating and not tc.blocked and tc.error is None for tc in bundle.tool_calls
+        )
 
     async def execute_with_gates(
         self,
@@ -233,7 +451,7 @@ class OnlineGateMiddleware:
         run_agent: AgentTurnCallback,
         schedule_async_grading: bool = True,
     ) -> OnlineGateOutcome:
-        """Run agent turn, enforce Hook 2 Pre-Delivery Gate + retries, then schedule Stage 2."""
+        """Run agent turn, enforce Hook 2 Pre-Delivery Gate + side-effect-safe retries."""
         max_retries = agent_bundle.manifest.execution_profile.max_revision_retries
         feedback: str | None = None
         retries_used = 0
@@ -260,6 +478,7 @@ class OnlineGateMiddleware:
                         "attempt": attempt,
                         "passed": pre_eval.passed_all_blocking,
                         "reward": pre_eval.cumulative_reward,
+                        "assurance_level": pre_eval.assurance_level,
                         "alerts": pre_eval.alerts,
                     },
                 )
@@ -269,7 +488,30 @@ class OnlineGateMiddleware:
                 break
 
             failed = [r for r in pre_eval.results if not r.passed and not r.skipped]
-            feedback = " ; ".join(f"[{r.verifier_id}] {r.explanation}" for r in failed)
+            feedback = " ; ".join(
+                f"[{r.verifier_id}:{r.reason_code}] {r.explanation}" for r in failed
+            )
+
+            # Side-effect-safe retry rule (Wave 1.5):
+            # Never re-execute an agent turn after a mutating tool call has already succeeded.
+            if self._has_committed_mutation(bundle):
+                bundle.fallback_triggered = True
+                bundle.assurance_level = "failed_closed"
+                if "retry_blocked_after_committed_mutation" not in bundle.degraded_reasons:
+                    bundle.degraded_reasons.append("retry_blocked_after_committed_mutation")
+                bundle.output = self.safe_fallback_message
+                self.trace_store.log_audit_event(
+                    "hook2_retry_blocked_post_mutation",
+                    {
+                        "trace_id": bundle.trace_id,
+                        "committed_tools": [
+                            tc.tool_name
+                            for tc in bundle.tool_calls
+                            if tc.mutating and not tc.blocked and tc.error is None
+                        ],
+                    },
+                )
+                break
 
             if attempt < max_retries:
                 retries_used += 1
@@ -338,6 +580,7 @@ class OnlineGateMiddleware:
             full_eval.cumulative_reward < reward_threshold
             or bundle.fallback_triggered
             or bundle.hitl_escalated
+            or full_eval.has_verifier_errors
         )
         if should_capture:
             reasons = []
@@ -349,6 +592,8 @@ class OnlineGateMiddleware:
                 reasons.append("pre_delivery_fallback_triggered")
             if bundle.hitl_escalated:
                 reasons.append("pre_action_hitl_escalated")
+            if full_eval.has_verifier_errors:
+                reasons.append("verifier_error_recorded")
             self._capture_regression_candidate(
                 bundle,
                 full_eval,
@@ -358,7 +603,7 @@ class OnlineGateMiddleware:
         return full_eval
 
     async def drain_background_tasks(self) -> None:
-        """Await all in-flight Stage 2 async grading tasks (useful in tests & graceful shutdown)."""
+        """Await all in-flight Stage 2 async grading tasks."""
         if self._background_tasks:
             await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
 

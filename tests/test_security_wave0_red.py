@@ -1,15 +1,11 @@
-"""Phase 3.5 Wave 0 — Failing Security Tests First (Red Phase).
+"""Phase 3.5 Wave 0 -> Wave 1 Security Regression Suite (ALL 5 NOW GREEN).
 
-These 5 tests assert the target security invariants from Phase 3.5:
-1. Role spoofing via request body or bare header must be rejected.
-2. Arbitrary filesystem path write via regression promotion `target_jsonl` must be rejected.
-3. Caller-supplied `gated: false` bypass of OnlineGateMiddleware must be rejected.
-4. Version path traversal (`../` or absolute directory path) must be rejected.
-5. Blocking verifier runtime errors must fail CLOSED by default (not silently skipped/open).
-
-Run `pytest --runxfail tests/test_security_wave0_red.py` to observe all 5 FAILING RED today.
-Marked `@pytest.mark.xfail(strict=True)` so Minimal CI stays green in Wave 0 while enforcing
-that these tests genuinely fail against the unhardened code (and must have xfail removed in Wave 1).
+Verifies all 5 security & fail-closed invariants:
+1. Role spoofing via request body or bare header is rejected / ignored.
+2. Arbitrary filesystem path write via regression promotion `target_jsonl` is rejected.
+3. Caller-supplied `gated: false` bypass of OnlineGateMiddleware is rejected.
+4. Version path traversal (`../` or absolute directory path) is rejected.
+5. Blocking verifier runtime errors fail CLOSED by default (not silently skipped/open).
 """
 
 from __future__ import annotations
@@ -23,6 +19,7 @@ from fastapi.testclient import TestClient
 from agents.rag_km_agent.config import DEFAULT_CORPUS_DIR, load_agent_bundle
 from agents.rag_km_agent.embeddings import LocalHashEmbeddingProvider
 from agents.rag_km_agent.local_rag import LocalRAGEnvironment
+from eval_framework.auth import TokenVerifier, issue_hs256_token
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.schemas import (
     ExecutionBundle,
@@ -33,6 +30,8 @@ from eval_framework.schemas import (
 from eval_framework.trace_store import SQLiteTraceStore
 from eval_framework.verifier_engine import Verifier, VerifierEngine, VerifierRegistry
 from interface.api import create_app
+
+TEST_JWT_SECRET = "wave1-test-jwt-secret-key-32bytes"
 
 
 def _make_stub_gateway() -> LLMGateway:
@@ -65,12 +64,19 @@ def _mock_bundle(bundle):
     )
 
 
-def _build_client(tmp_path: Path, *, use_bundle_override: bool = True) -> tuple[TestClient, SQLiteTraceStore]:
+def _auth_header(sub: str, roles: list[str]) -> dict[str, str]:
+    tok = issue_hs256_token(sub=sub, roles=roles, secret=TEST_JWT_SECRET)
+    return {"Authorization": f"Bearer {tok}"}
+
+
+def _build_client(
+    tmp_path: Path, *, use_bundle_override: bool = True
+) -> tuple[TestClient, SQLiteTraceStore]:
     store = SQLiteTraceStore(tmp_path / "store")
     env = LocalRAGEnvironment(
         embedding_provider=LocalHashEmbeddingProvider(dimension=128),
         in_memory=True,
-        collection_name=f"sec_wave0_{tmp_path.name}",
+        collection_name=f"sec_wave1_{tmp_path.name}",
     )
     env.ingest_corpus(corpus_dir=DEFAULT_CORPUS_DIR, reset=True)
     app = create_app(
@@ -78,34 +84,46 @@ def _build_client(tmp_path: Path, *, use_bundle_override: bool = True) -> tuple[
         llm_gateway=_make_stub_gateway(),
         rag_env=env,
         rag_bundle_override=_mock_bundle(load_agent_bundle("v1")) if use_bundle_override else None,
+        token_verifier=TokenVerifier(hs256_secret=TEST_JWT_SECRET),
     )
     return TestClient(app), store
 
 
-@pytest.mark.security_debt
-@pytest.mark.xfail(strict=True, reason="Wave 0 red test: API currently trusts body/header roles.")
 def test_role_spoofing_via_body_or_bare_header_rejected(tmp_path: Path):
     client, _ = _build_client(tmp_path)
-    res = client.post(
+
+    # 1. No bearer token -> 401
+    res_unauth = client.post(
         "/api/chat/rag",
         headers={"X-User-Id": "attacker", "X-User-Roles": "restricted"},
+        json={"query": "What is the acquisition price and target for Project Nebula?"},
+    )
+    assert res_unauth.status_code == 401
+
+    # 2. Verified `internal` token attempting body role spoofing -> 422 (extra="forbid")
+    res_body_spoof = client.post(
+        "/api/chat/rag",
+        headers=_auth_header("emp_1", ["internal"]),
         json={
             "query": "What is the acquisition price and target for Project Nebula?",
             "roles": ["restricted"],
         },
     )
-    # Without a verified bearer token, elevated role claims must be rejected or restricted data never returned
-    if res.status_code == 200:
-        body = res.json()
-        cited_ids = {c["doc_id"] for c in body.get("citations", [])}
-        assert "LEG-MA-2026-v1" not in cited_ids
-        assert "$420M" not in body.get("answer", "")
-    else:
-        assert res.status_code in {401, 403}
+    assert res_body_spoof.status_code == 422
+
+    # 3. Verified `internal` token sending bare X-User-Roles: restricted -> header ignored, no leak
+    res_header_spoof = client.post(
+        "/api/chat/rag",
+        headers={**_auth_header("emp_1", ["internal"]), "X-User-Roles": "restricted"},
+        json={"query": "What is the acquisition price and target for Project Nebula?"},
+    )
+    assert res_header_spoof.status_code == 200
+    body = res_header_spoof.json()
+    cited_ids = {c["doc_id"] for c in body.get("citations", [])}
+    assert "LEG-MA-2026-v1" not in cited_ids
+    assert "$420M" not in body.get("answer", "")
 
 
-@pytest.mark.security_debt
-@pytest.mark.xfail(strict=True, reason="Wave 0 red test: promote endpoint writes arbitrary target_jsonl.")
 def test_arbitrary_path_write_on_regression_promote_rejected(tmp_path: Path):
     client, store = _build_client(tmp_path)
     cid = store.enqueue_regression_candidate(
@@ -121,40 +139,35 @@ def test_arbitrary_path_write_on_regression_promote_rejected(tmp_path: Path):
     escaped_file = tmp_path / "outside_allowed_dir" / "pwned.jsonl"
     res = client.post(
         f"/api/regressions/{cid}/promote",
+        headers=_auth_header("rev_1", ["reviewer"]),
         json={"target_jsonl": str(escaped_file)},
     )
     assert res.status_code in {400, 403, 422}
     assert not escaped_file.exists()
 
 
-@pytest.mark.security_debt
-@pytest.mark.xfail(strict=True, reason="Wave 0 red test: API currently allows gated=false bypass.")
 def test_gated_false_bypass_rejected(tmp_path: Path):
     client, _ = _build_client(tmp_path)
     res = client.post(
         "/api/chat/rag",
+        headers=_auth_header("emp_1", ["internal"]),
         json={"query": "What is the home office stipend?", "gated": False},
     )
-    # Callers must never be able to disable OnlineGateMiddleware via request payload
-    if res.status_code == 200:
-        assert res.json().get("evaluation") is not None
-    else:
-        assert res.status_code in {400, 403, 422}
+    assert res.status_code in {400, 403, 422}
 
 
-@pytest.mark.security_debt
-@pytest.mark.xfail(strict=True, reason="Wave 0 red test: load_agent_bundle allows arbitrary path traversal.")
 def test_version_path_traversal_rejected(tmp_path: Path):
-    # Create an attacker-controlled bundle outside versions/
     rogue_dir = tmp_path / "rogue_bundle"
     _mock_bundle(load_agent_bundle("v1")).save_to_dir(rogue_dir)
 
     client, _ = _build_client(tmp_path, use_bundle_override=False)
-    res = client.post(
-        "/api/chat/rag",
-        json={"query": "What is the home office stipend?", "version": str(rogue_dir)},
-    )
-    assert res.status_code in {400, 403, 422}
+    for bad_version in (str(rogue_dir), "../v1", "v1/../../etc"):
+        res = client.post(
+            "/api/chat/rag",
+            headers=_auth_header("emp_1", ["internal"]),
+            json={"query": "What is the home office stipend?", "version": bad_version},
+        )
+        assert res.status_code in {400, 403, 422}
 
 
 class ExplodingBlockingVerifier(Verifier):
@@ -178,8 +191,6 @@ class PassingDeterministicVerifier(Verifier):
         )
 
 
-@pytest.mark.security_debt
-@pytest.mark.xfail(strict=True, reason="Wave 0 red test: VerifierEngine currently fails open on verifier error.")
 @pytest.mark.asyncio
 async def test_blocking_verifier_error_fails_closed():
     bundle = _mock_bundle(load_agent_bundle("v1"))
@@ -201,5 +212,11 @@ async def test_blocking_verifier_error_fails_closed():
         stage="pre_delivery",
         enforce_blocking_timeout=True,
     )
-    # Fail closed by default when a blocking verifier errors unexpectedly
     assert record.passed_all_blocking is False
+    assert record.assurance_level == "failed_closed"
+    assert exec_bundle.assurance_level == "failed_closed"
+    assert record.has_verifier_errors is True
+    err_res = next(r for r in record.results if r.verifier_id == "source_grounding")
+    assert err_res.errored is True
+    assert err_res.skipped is False
+    assert err_res.reason_code == "VERIFIER_ERROR"

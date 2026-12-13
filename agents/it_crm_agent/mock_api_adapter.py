@@ -65,6 +65,7 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
         self._refunds: list[dict[str, Any]] = []
         self._mfa_resets: list[dict[str, Any]] = []
         self._api_calls: list[dict[str, Any]] = []
+        self._idempotency_cache: dict[str, dict[str, Any]] = {}
         self._remaining_transient_failures: dict[str, int] = {}
         self._transient_status_code: int = 503
         self._initialized: bool = False
@@ -76,6 +77,7 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
         self._refunds = []
         self._mfa_resets = []
         self._api_calls = []
+        self._idempotency_cache = {}
         self._remaining_transient_failures = dict(task_seed.get("transient_failures", {}))
         self._transient_status_code = int(task_seed.get("transient_status_code", 503))
         self._initialized = True
@@ -136,7 +138,11 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
             ticket_id: str,
             status: str,
             resolution_note: str = "",
+            idempotency_key: str | None = None,
         ) -> dict[str, Any]:
+            if idempotency_key and idempotency_key in self._idempotency_cache:
+                return copy.deepcopy(self._idempotency_cache[idempotency_key])
+
             def _do() -> dict[str, Any]:
                 ticket = self._tickets.get(ticket_id)
                 if ticket is None:
@@ -144,7 +150,10 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
                 ticket["status"] = status
                 if resolution_note:
                     ticket["notes"].append(resolution_note)
-                return {"updated": True, "ticket": copy.deepcopy(ticket)}
+                res = {"updated": True, "ticket": copy.deepcopy(ticket)}
+                if idempotency_key:
+                    self._idempotency_cache[idempotency_key] = copy.deepcopy(res)
+                return res
 
             return self._call_with_retry("PATCH /tickets", _do)
 
@@ -153,7 +162,11 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
             invoice_id: str,
             amount_usd: float,
             reason: str = "",
+            idempotency_key: str | None = None,
         ) -> dict[str, Any]:
+            if idempotency_key and idempotency_key in self._idempotency_cache:
+                return copy.deepcopy(self._idempotency_cache[idempotency_key])
+
             def _do() -> dict[str, Any]:
                 refund_rec = {
                     "refund_id": f"REF-{len(self._refunds) + 1:04d}",
@@ -161,6 +174,7 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
                     "invoice_id": invoice_id,
                     "amount_usd": float(amount_usd),
                     "reason": reason,
+                    "idempotency_key": idempotency_key,
                     "status": "processed",
                 }
                 self._refunds.append(refund_rec)
@@ -168,17 +182,29 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
                     self._tickets[ticket_id]["notes"].append(
                         f"Refund {refund_rec['refund_id']} processed (${amount_usd:.2f})."
                     )
-                return {"processed": True, "refund": refund_rec}
+                res = {"processed": True, "refund": refund_rec}
+                if idempotency_key:
+                    self._idempotency_cache[idempotency_key] = copy.deepcopy(res)
+                return res
 
             return self._call_with_retry("POST /refunds", _do)
 
-        def reset_mfa_token(employee_id: str, ticket_id: str, reason: str = "") -> dict[str, Any]:
+        def reset_mfa_token(
+            employee_id: str,
+            ticket_id: str,
+            reason: str = "",
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            if idempotency_key and idempotency_key in self._idempotency_cache:
+                return copy.deepcopy(self._idempotency_cache[idempotency_key])
+
             def _do() -> dict[str, Any]:
                 rec = {
                     "reset_id": f"MFA-{len(self._mfa_resets) + 1:04d}",
                     "employee_id": employee_id,
                     "ticket_id": ticket_id,
                     "reason": reason,
+                    "idempotency_key": idempotency_key,
                     "status": "reset_issued",
                 }
                 self._mfa_resets.append(rec)
@@ -187,7 +213,10 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
                     self._tickets[ticket_id]["notes"].append(
                         f"MFA token reset {rec['reset_id']} issued for {employee_id}."
                     )
-                return {"reset": True, "record": rec}
+                res = {"reset": True, "record": rec}
+                if idempotency_key:
+                    self._idempotency_cache[idempotency_key] = copy.deepcopy(res)
+                return res
 
             return self._call_with_retry("POST /identity/mfa-reset", _do)
 
@@ -217,4 +246,5 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
         self._refunds = []
         self._mfa_resets = []
         self._api_calls = []
+        self._idempotency_cache = {}
         self._initialized = False

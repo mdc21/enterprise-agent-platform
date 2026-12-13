@@ -26,12 +26,21 @@ tool_schemas:
   lookup_ticket:
     description: Read-only lookup of a CRM or IT support ticket by ticket_id.
     mutating: false
+    risk_level: low
+    required_roles: []
     required_params:
       - ticket_id
     policy_limits: {}
   update_ticket_status:
     description: Update ticket status and append a resolution note.
     mutating: true
+    risk_level: medium
+    required_roles:
+      - support_tier1
+      - support_tier2
+      - finance_approver
+      - it_admin
+      - admin
     required_params:
       - ticket_id
       - status
@@ -39,6 +48,11 @@ tool_schemas:
   issue_refund:
     description: Issue a billing refund up to $500 automatically (requires support_tier2 or finance_approver).
     mutating: true
+    risk_level: high
+    required_roles:
+      - support_tier2
+      - finance_approver
+      - admin
     required_params:
       - ticket_id
       - invoice_id
@@ -48,6 +62,10 @@ tool_schemas:
   reset_mfa_token:
     description: Reset an employee's Okta FIDO2/MFA token (requires it_admin role).
     mutating: true
+    risk_level: high
+    required_roles:
+      - it_admin
+      - admin
     required_params:
       - employee_id
       - ticket_id

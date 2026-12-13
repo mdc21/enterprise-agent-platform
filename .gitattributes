@@ -1,7 +1,7 @@
 # Exclude local secrets, OS metadata, build artifacts, and runtime stores from git archive distributables
 .env export-ignore
 .env.* export-ignore
-!.env.example -export-ignore
+.env.example -export-ignore
 .DS_Store export-ignore
 **/.DS_Store export-ignore
 *.egg-info export-ignore

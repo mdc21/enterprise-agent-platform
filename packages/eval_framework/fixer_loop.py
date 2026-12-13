@@ -157,14 +157,24 @@ class VarianceBenchmarkRunner:
                 v_scores: dict[str, float] = {}
                 explanations: dict[str, str] = {}
                 failed_vids: list[str] = []
+                errored_vids: list[str] = []
                 for res in eval_rec.results:
-                    if res.skipped or res.timed_out:
+                    if res.errored:
+                        errored_vids.append(f"{res.verifier_id}({res.reason_code})")
+                    if res.skipped:
                         continue
                     v_scores[res.verifier_id] = res.score
                     explanations[res.verifier_id] = res.explanation
-                    all_verifier_scores.setdefault(res.verifier_id, []).append(res.score)
+                    if not eval_rec.has_verifier_errors:
+                        all_verifier_scores.setdefault(res.verifier_id, []).append(res.score)
                     if not res.passed:
                         failed_vids.append(res.verifier_id)
+
+                # Offline: an errored verifier invalidates the trial instead of shrinking denominator
+                trial_invalidated = bool(errored_vids)
+                invalidation_reason = (
+                    f"Verifier error(s): {', '.join(errored_vids)}" if trial_invalidated else None
+                )
 
                 total_tokens = int(
                     exec_bundle.token_usage.get("total_tokens")
@@ -179,14 +189,16 @@ class VarianceBenchmarkRunner:
                         task_id=task.id,
                         trial_index=trial_idx,
                         trace_id=exec_bundle.trace_id,
-                        cumulative_reward=eval_rec.cumulative_reward,
+                        cumulative_reward=0.0 if trial_invalidated else eval_rec.cumulative_reward,
                         latency_ms=exec_bundle.latency_ms,
                         cost_usd=exec_bundle.cost_usd,
                         token_count=total_tokens,
                         verifier_scores=v_scores,
-                        blocking_passed=eval_rec.passed_all_blocking,
+                        blocking_passed=False if trial_invalidated else eval_rec.passed_all_blocking,
                         failed_verifiers=failed_vids,
                         explanations=explanations,
+                        invalidated=trial_invalidated,
+                        invalidation_reason=invalidation_reason,
                     )
                 )
 
@@ -225,6 +237,9 @@ class VarianceBenchmarkRunner:
             if scores
         }
 
+        invalidated_count = sum(
+            1 for ts in task_stats_list for t in ts.trials if t.invalidated
+        )
         return BenchmarkReport(
             suite_name=suite_name,
             agent_id=agent_bundle.manifest.agent_id,
@@ -239,6 +254,7 @@ class VarianceBenchmarkRunner:
             ),
             mean_cost_usd=round(statistics.mean(ts.mean_cost_usd for ts in task_stats_list), 8),
             mean_tokens=round(statistics.mean(ts.mean_tokens for ts in task_stats_list), 2),
+            invalidated_trials=invalidated_count,
             per_verifier_mean=per_verifier_mean,
             per_verifier_min=per_verifier_min,
         )

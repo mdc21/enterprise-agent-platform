@@ -151,8 +151,10 @@ async def test_blocking_verifier_timeout_fails_safe_and_logs_alert(tmp_path: Pat
         enforce_blocking_timeout=True,
     )
 
-    # Chat does NOT crash; deterministic check passes; verifier_timeout alert logged
+    # Degrade path visibly records assurance_level="degraded" without crashing chat
     assert record.passed_all_blocking is True
+    assert record.assurance_level == "degraded"
+    assert exec_bundle.assurance_level == "degraded"
     assert "verifier_timeout:source_grounding" in record.alerts
     timed_out = next(r for r in record.results if r.verifier_id == "source_grounding")
     assert timed_out.timed_out is True and timed_out.skipped is True

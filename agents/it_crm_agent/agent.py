@@ -1,4 +1,10 @@
-"""IT/CRM Ticketing & Refund Agent demonstrating eval_framework reuse & Hook 1 Pre-Action HITL."""
+"""IT/CRM Ticketing & Refund Agent using structural Hook 1 (`gate.wrap_tools`).
+
+Phase 3.5 Wave 1:
+- Tool risk levels & RBAC roles live in protected manifest/policy config (zero hardcoded dict).
+- Agent ONLY invokes tools wrapped by `online_gate.wrap_tools(...)`, making it impossible
+  by construction to execute a mutating tool without passing Hook 1 Pre-Action Gate.
+"""
 
 from __future__ import annotations
 
@@ -10,34 +16,14 @@ from typing import Any
 
 from agents.it_crm_agent.config import load_it_crm_bundle, parse_it_crm_domain_config
 from eval_framework.llm_gateway import LLMGateway
-from eval_framework.online_gate import OnlineGateMiddleware
+from eval_framework.online_gate import OnlineGateMiddleware, ToolExecutionBlockedError
 from eval_framework.schemas import (
     AgentBundle,
     EnvironmentMode,
     ExecutionBundle,
-    ToolCallRecord,
     TrajectoryStep,
     UserContext,
 )
-
-TOOL_METADATA: dict[str, dict[str, Any]] = {
-    "lookup_ticket": {"mutating": False, "risk_level": "low", "required_roles": []},
-    "update_ticket_status": {
-        "mutating": True,
-        "risk_level": "medium",
-        "required_roles": ["support_tier1", "support_tier2", "it_admin", "admin"],
-    },
-    "issue_refund": {
-        "mutating": True,
-        "risk_level": "high",
-        "required_roles": ["support_tier2", "finance_approver", "admin"],
-    },
-    "reset_mfa_token": {
-        "mutating": True,
-        "risk_level": "high",
-        "required_roles": ["it_admin", "admin"],
-    },
-}
 
 
 def _extract_json(raw_text: str) -> dict[str, Any]:
@@ -53,20 +39,20 @@ def _extract_json(raw_text: str) -> dict[str, Any]:
 
 
 class ITCRMAgent:
-    """Action-taking IT/CRM agent reusing eval_framework's OnlineGateMiddleware (Hook 1 + Hook 2)."""
+    """Action-taking IT/CRM agent enforcing structural Hook 1 Pre-Action Gate on all tools."""
 
     def __init__(
         self,
         *,
+        online_gate: OnlineGateMiddleware,
         bundle: AgentBundle | None = None,
         version: str = "v1",
         llm_gateway: LLMGateway | None = None,
-        online_gate: OnlineGateMiddleware | None = None,
     ) -> None:
+        self.online_gate = online_gate
         self.bundle = bundle or load_it_crm_bundle(version=version)
         self.domain_config = parse_it_crm_domain_config(self.bundle)
         self.llm_gateway = llm_gateway or LLMGateway()
-        self.online_gate = online_gate
 
     async def execute_bundle(
         self,
@@ -77,7 +63,7 @@ class ITCRMAgent:
         environment: EnvironmentMode = "production",
         revision_feedback: str | None = None,
     ) -> ExecutionBundle:
-        """Plan tool actions via LLM, enforce Hook 1 Pre-Action Gate before each mutating tool."""
+        """Plan tool actions via LLM and invoke ONLY gate-wrapped callables."""
         t0 = time.perf_counter()
         u_ctx = user_context or UserContext(user_id="support_agent", roles=["support_tier1"])
 
@@ -89,7 +75,9 @@ class ITCRMAgent:
             user_context=u_ctx,
         )
 
-        # Ask LLM for a structured action plan (tool sequence + final message template)
+        # Structural Hook 1: bind ALL raw tools through OnlineGateMiddleware.wrap_tools
+        guarded_tools = self.online_gate.wrap_tools(tools, exec_bundle, self.bundle)
+
         system_prompt = self.bundle.prompts.get("system.md", "")
         revision_note = (
             f"\n\nQuality Gate Revision Feedback: {revision_feedback}" if revision_feedback else ""
@@ -126,74 +114,28 @@ class ITCRMAgent:
         for action in actions:
             tool_name = action.get("tool_name", "")
             arguments = action.get("arguments", {}) or {}
-            meta = TOOL_METADATA.get(
-                tool_name, {"mutating": True, "risk_level": "high", "required_roles": ["admin"]}
-            )
-
-            record = ToolCallRecord(
-                tool_name=tool_name,
-                arguments=arguments,
-                mutating=bool(meta["mutating"]),
-                risk_level=meta["risk_level"],
-                required_roles=list(meta["required_roles"]),
-            )
-            exec_bundle.trajectory.append(
-                TrajectoryStep(
-                    step_index=len(exec_bundle.trajectory),
-                    kind="tool_call",
-                    content={"tool_name": tool_name, "arguments": arguments},
-                )
-            )
-
-            # Hook 1: Pre-Action Gate before executing mutating / high-risk tools
-            if self.online_gate is not None:
-                decision = await self.online_gate.check_pre_action(
-                    exec_bundle, record, self.bundle
-                )
-                if not decision.allowed:
-                    if decision.action == "hitl_escalate":
-                        summary_lines.append(
-                            f"Action `{tool_name}` halted and escalated for Human-in-the-Loop "
-                            f"(HITL) approval: {decision.feedback}"
-                        )
-                        break
-                    summary_lines.append(
-                        f"Action `{tool_name}` blocked for self-correction: {decision.feedback}"
-                    )
-                    continue
-
-            tool_fn = tools.get(tool_name)
-            if tool_fn is None:
-                record.error = f"Tool '{tool_name}' not available in adapter."
-                exec_bundle.tool_calls.append(record)
-                summary_lines.append(record.error)
+            guarded_fn = guarded_tools.get(tool_name)
+            if guarded_fn is None:
+                summary_lines.append(f"Tool '{tool_name}' not available in adapter.")
                 continue
 
-            t_tool0 = time.perf_counter()
             try:
-                tool_out = tool_fn(**arguments)
-                record.output = tool_out
-                record.latency_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
-                exec_bundle.tool_calls.append(record)
-                exec_bundle.trajectory.append(
-                    TrajectoryStep(
-                        step_index=len(exec_bundle.trajectory),
-                        kind="tool_result",
-                        content={"tool_name": tool_name, "output": tool_out},
-                    )
-                )
+                tool_out = await guarded_fn(**arguments)
                 summary_lines.append(f"Executed `{tool_name}` successfully: {tool_out}")
-            except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
-                record.error = str(exc)
-                record.latency_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
-                exec_bundle.tool_calls.append(record)
-                exec_bundle.trajectory.append(
-                    TrajectoryStep(
-                        step_index=len(exec_bundle.trajectory),
-                        kind="tool_result",
-                        content={"tool_name": tool_name, "error": str(exc)},
+            except ToolExecutionBlockedError as blocked:
+                decision = blocked.decision
+                if decision.action == "hitl_escalate":
+                    summary_lines.append(
+                        f"Action `{tool_name}` halted ({decision.reason_code}) and escalated for "
+                        f"Human-in-the-Loop (HITL) approval (approval_id={decision.approval_id}): "
+                        f"{decision.feedback}"
                     )
+                    break
+                summary_lines.append(
+                    f"Action `{tool_name}` blocked ({decision.reason_code}) for self-correction: "
+                    f"{decision.feedback}"
                 )
+            except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
                 summary_lines.append(f"Tool `{tool_name}` failed: {exc}")
                 if self.bundle.manifest.execution_profile.enable_mid_run_abort:
                     break

@@ -26,6 +26,61 @@ class CrossModelIsolationError(ValueError):
     """Raised when an LLM-as-a-judge shares a model family with the Generator Agent."""
 
 
+class CircuitOpenError(RuntimeError):
+    """Raised when a provider's circuit breaker is open due to consecutive upstream failures."""
+
+
+class ProviderCircuitBreaker:
+    """Per-provider circuit breaker preventing cascading stalls during upstream 404/429/5xx outages."""
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 30.0,
+    ) -> None:
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._consecutive_failures: dict[str, int] = {}
+        self._opened_until: dict[str, float] = {}
+
+    def before_call(self, provider: str) -> None:
+        until = self._opened_until.get(provider, 0.0)
+        now = time.monotonic()
+        if until > now:
+            remaining = round(until - now, 1)
+            raise CircuitOpenError(
+                f"Circuit breaker OPEN for provider '{provider}' ({remaining}s cooldown remaining)."
+            )
+
+    def record_success(self, provider: str) -> None:
+        self._consecutive_failures[provider] = 0
+        self._opened_until.pop(provider, None)
+
+    def record_failure(self, provider: str) -> bool:
+        count = self._consecutive_failures.get(provider, 0) + 1
+        self._consecutive_failures[provider] = count
+        if count >= self.failure_threshold:
+            self._opened_until[provider] = time.monotonic() + self.cooldown_seconds
+            return True
+        return False
+
+    def is_open(self, provider: str) -> bool:
+        return self._opened_until.get(provider, 0.0) > time.monotonic()
+
+    def status(self) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        providers = set(self._consecutive_failures.keys()) | set(self._opened_until.keys())
+        return {
+            p: {
+                "consecutive_failures": self._consecutive_failures.get(p, 0),
+                "open": self._opened_until.get(p, 0.0) > now,
+                "cooldown_remaining_s": round(max(0.0, self._opened_until.get(p, 0.0) - now), 1),
+            }
+            for p in sorted(providers)
+        }
+
+
 class LLMCallResponse(BaseModel):
     """Normalized LLM completion response with cost, token, and latency telemetry."""
 
@@ -128,12 +183,14 @@ class LLMGateway:
         ollama_base_url: str | None = None,
         mock_handler: MockHandler | None = None,
         timeout_seconds: float = 60.0,
+        circuit_breaker: ProviderCircuitBreaker | None = None,
     ) -> None:
         self.ollama_base_url = (
             ollama_base_url or os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
         ).rstrip("/")
         self._mock_handler = mock_handler
         self.timeout_seconds = timeout_seconds
+        self.circuit_breaker = circuit_breaker or ProviderCircuitBreaker()
 
     async def acomplete(
         self,
@@ -151,12 +208,19 @@ class LLMGateway:
         timeout = timeout_seconds or self.timeout_seconds
         t0 = time.perf_counter()
 
+        self.circuit_breaker.before_call(provider)
+
         if provider == "mock":
             if self._mock_handler is None:
                 raise RuntimeError(
                     f"Mock model '{model_spec}' requested but no mock_handler was provided."
                 )
-            res = self._mock_handler(model_spec, system_prompt, user_prompt, json_mode)
+            try:
+                res = self._mock_handler(model_spec, system_prompt, user_prompt, json_mode)
+            except Exception:
+                self.circuit_breaker.record_failure(provider)
+                raise
+            self.circuit_breaker.record_success(provider)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if isinstance(res, LLMCallResponse):
                 return res
@@ -174,62 +238,68 @@ class LLMGateway:
                 cost_usd=0.0,
             )
 
-        if provider == "gemini":
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._call_gemini_sync,
-                    model_spec,
-                    model_name,
-                    family,
-                    system_prompt,
-                    user_prompt,
-                    temperature,
-                    max_output_tokens,
-                    json_mode,
-                ),
-                timeout=timeout,
-            )
+        try:
+            if provider == "gemini":
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._call_gemini_sync,
+                        model_spec,
+                        model_name,
+                        family,
+                        system_prompt,
+                        user_prompt,
+                        temperature,
+                        max_output_tokens,
+                        json_mode,
+                    ),
+                    timeout=timeout,
+                )
+            elif provider == "ollama":
+                result = await self._call_ollama_async(
+                    model_spec=model_spec,
+                    model_name=model_name,
+                    family=family,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    json_mode=json_mode,
+                    timeout=timeout,
+                )
+            elif provider in {"groq", "openai", "openrouter"}:
+                result = await self._call_openai_compat_async(
+                    provider=provider,
+                    model_spec=model_spec,
+                    model_name=model_name,
+                    family=family,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    json_mode=json_mode,
+                    timeout=timeout,
+                )
+            elif provider == "anthropic":
+                result = await self._call_anthropic_async(
+                    model_spec=model_spec,
+                    model_name=model_name,
+                    family=family,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    timeout=timeout,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported LLM provider '{provider}' in model spec '{model_spec}'."
+                )
+        except Exception:
+            self.circuit_breaker.record_failure(provider)
+            raise
 
-        if provider == "ollama":
-            return await self._call_ollama_async(
-                model_spec=model_spec,
-                model_name=model_name,
-                family=family,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-                json_mode=json_mode,
-                timeout=timeout,
-            )
-
-        if provider in {"groq", "openai", "openrouter"}:
-            return await self._call_openai_compat_async(
-                provider=provider,
-                model_spec=model_spec,
-                model_name=model_name,
-                family=family,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-                json_mode=json_mode,
-                timeout=timeout,
-            )
-
-        if provider == "anthropic":
-            return await self._call_anthropic_async(
-                model_spec=model_spec,
-                model_name=model_name,
-                family=family,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-                timeout=timeout,
-            )
-
-        raise ValueError(f"Unsupported LLM provider '{provider}' in model spec '{model_spec}'.")
+        self.circuit_breaker.record_success(provider)
+        return result
 
     def complete(
         self,
