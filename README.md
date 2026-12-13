@@ -65,8 +65,8 @@ cp .env.example .env
 
 Edit `agents/rag_km_agent/versions/v1/manifest.yaml` (single source of truth for model routing):
 - **Generator:** `gemini/gemini-3.5-flash-lite`
-- **Fast Blocking Judge (default, <800ms Interactive SLA):** `groq/llama-3.1-8b-instant` (`meta_llama`, isolated from `google_gemini`)
-- **Cross-Model Async Judges & Fixer (default):** `groq/llama-3.3-70b-versatile`
+- **Fast Blocking Judge (default, <800ms Interactive SLA):** `groq/openai/gpt-oss-20b` (`openai_gpt`, isolated from `google_gemini`)
+- **Cross-Model Async Judges & Fixer (default):** `groq/openai/gpt-oss-120b`
 - **Offline Local Alternative:** Switch judge/fixer fields in `manifest.yaml` to `ollama/llama3.1:8b` (requires no API key).
 
 ### 3. Ingest & Run

@@ -286,12 +286,15 @@ async def test_full_six_step_fixer_loop_promotes_v2_with_audit_diff(tmp_path: Pa
 
     async def _execute_agent(agent_bundle: AgentBundle, task: BenchmarkTask, tools):
         agent = RAGGeneratorAgent(bundle=agent_bundle, llm_gateway=gateway)
-        return await agent.execute_bundle(
+        exec_bundle = await agent.execute_bundle(
             task.query,
             user_context=task.user_context,
             environment="offline_eval",
             search_tool=tools["search_knowledge_base"],
         )
+        # Stabilize sub-millisecond mock wall-clock jitter in CI
+        exec_bundle.latency_ms = 120.0
+        return exec_bundle
 
     report = await fixer_loop.run(
         baseline_bundle=v1_bundle,

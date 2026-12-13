@@ -379,22 +379,31 @@ class LLMGateway:
             raise ValueError(f"{env_var} is required for provider '{provider}'.")
 
         t0 = time.perf_counter()
+        effective_max_tokens = max_output_tokens
         payload: dict[str, Any] = {
             "model": model_name,
             "temperature": temperature,
-            "max_tokens": max_output_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        # Reasoning models (e.g. Groq openai/gpt-oss-*) share token budget with thinking tokens
+        if provider == "groq" and "gpt-oss" in model_name.lower():
+            effective_max_tokens = max(max_output_tokens, 1024)
+            payload["reasoning_effort"] = "low" if max_output_tokens <= 512 else "medium"
+        payload["max_tokens"] = effective_max_tokens
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
+            if resp.is_error:
+                raise RuntimeError(
+                    f"{provider} API error {resp.status_code} for model '{model_name}': "
+                    f"{resp.text[:500]}"
+                )
             data = resp.json()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
