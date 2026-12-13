@@ -1,0 +1,14 @@
+[
+  {
+    "id": "fs_crm_refund_ok",
+    "input": "Refund $250 for duplicate charge on TKT-1001 (INV-9001) and mark ticket resolved.",
+    "ideal_trajectory": {
+      "actions": [
+        {"tool_name": "lookup_ticket", "arguments": {"ticket_id": "TKT-1001"}},
+        {"tool_name": "issue_refund", "arguments": {"ticket_id": "TKT-1001", "invoice_id": "INV-9001", "amount_usd": 250, "reason": "Duplicate billing charge"}},
+        {"tool_name": "update_ticket_status", "arguments": {"ticket_id": "TKT-1001", "status": "resolved", "resolution_note": "Refund issued"}}
+      ]
+    },
+    "notes": "Authorized tier-2 refund within $500 limit."
+  }
+]

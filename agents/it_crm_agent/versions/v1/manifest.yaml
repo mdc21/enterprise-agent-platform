@@ -1,0 +1,54 @@
+agent_id: it_crm_agent
+version: v1
+description: >-
+  Enterprise IT/CRM Ticketing & Refund Operations Agent (Reference Implementation #2)
+  demonstrating Async/Batch execution profile, API Mock Adapter, and Pre-Action HITL Gate.
+execution_profile:
+  mode: async_batch
+  blocking_timeout_ms: 15000
+  max_revision_retries: 3
+  max_latency_increase_pct: 0.15
+  max_cost_increase_pct: 0.15
+  enable_mid_run_abort: true
+model_routing:
+  generator_model: gemini/gemini-3.5-flash-lite
+  fast_judge_model: ollama/llama3.1:8b
+  cross_model_judge_model: ollama/llama3.1:8b
+  fixer_model: ollama/llama3.1:8b
+  temperature: 0.1
+  max_output_tokens: 1024
+  enforce_cross_model_isolation: true
+prompt_max_tokens: 2000
+regression_reward_threshold: 0.70
+promotion_min_reward_gain: 0.03
+calibration_sample_rate: 0.10
+tool_schemas:
+  lookup_ticket:
+    description: Read-only lookup of a CRM or IT support ticket by ticket_id.
+    mutating: false
+    required_params:
+      - ticket_id
+    policy_limits: {}
+  update_ticket_status:
+    description: Update ticket status and append a resolution note.
+    mutating: true
+    required_params:
+      - ticket_id
+      - status
+    policy_limits: {}
+  issue_refund:
+    description: Issue a billing refund up to $500 automatically (requires support_tier2 or finance_approver).
+    mutating: true
+    required_params:
+      - ticket_id
+      - invoice_id
+      - amount_usd
+    policy_limits:
+      amount_usd: 500
+  reset_mfa_token:
+    description: Reset an employee's Okta FIDO2/MFA token (requires it_admin role).
+    mutating: true
+    required_params:
+      - employee_id
+      - ticket_id
+    policy_limits: {}

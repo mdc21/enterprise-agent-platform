@@ -28,15 +28,21 @@ from agents.rag_km_agent.config import (
     DEFAULT_CORPUS_DIR,
     DEFAULT_DATASETS_DIR,
     DEFAULT_PERSIST_DIR,
+    DEFAULT_VERSIONS_DIR,
     load_agent_bundle,
     parse_rag_domain_config,
 )
 from agents.rag_km_agent.embeddings import build_embedding_provider
+from agents.rag_km_agent.fixer_plugins import build_rag_fixer_registry
 from agents.rag_km_agent.generator import RAGGeneratorAgent
 from agents.rag_km_agent.local_rag import LocalRAGEnvironment, RAGSnapshotAdapter
 from agents.rag_km_agent.models import RetrievalFilter
 from agents.rag_km_agent.verifiers import build_rag_verifier_registry
-from eval_framework.fixer_loop import VarianceBenchmarkRunner, load_benchmark_tasks
+from eval_framework.fixer_loop import (
+    FixerOptimizationLoop,
+    VarianceBenchmarkRunner,
+    load_benchmark_tasks,
+)
 from eval_framework.llm_gateway import LLMGateway, parse_model_spec
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.schemas import AgentBundle, UserContext
@@ -436,6 +442,88 @@ def cmd_regressions(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fix(args: argparse.Namespace) -> int:
+    """Run the live Six-Step Fixer Optimization Loop (vN -> vN+1 + git diff + audit_report.md)."""
+    bundle = load_agent_bundle(version=args.version)
+    domain_cfg = parse_rag_domain_config(bundle)
+    train_tasks = load_benchmark_tasks(DEFAULT_DATASETS_DIR / "train.jsonl")
+    val_tasks = load_benchmark_tasks(DEFAULT_DATASETS_DIR / "val.jsonl")
+    if args.train_limit:
+        train_tasks = train_tasks[: args.train_limit]
+    if args.val_limit:
+        val_tasks = val_tasks[: args.val_limit]
+
+    provider = build_embedding_provider(
+        backend=args.backend or "local_hash",
+        model=domain_cfg.embedding.model,
+        output_dimensionality=domain_cfg.embedding.dimensions,
+    )
+    store = SQLiteTraceStore(os.getenv("EVAL_STORE_DIR", ".eval_store"))
+    gateway = LLMGateway()
+    verifier_registry = build_rag_verifier_registry(gateway, bundle)
+    engine = VerifierEngine(verifier_registry, trace_store=store)
+    runner = VarianceBenchmarkRunner(engine, store)
+    fixer_loop = FixerOptimizationLoop(
+        benchmark_runner=runner,
+        tool_registry=build_rag_fixer_registry(),
+        llm_gateway=gateway,
+        trace_store=store,
+    )
+
+    async def _exec(agent_bundle: AgentBundle, task, tools):
+        agent = RAGGeneratorAgent(bundle=agent_bundle, llm_gateway=gateway)
+        return await agent.execute_bundle(
+            task.query,
+            user_context=task.user_context,
+            environment="offline_eval",
+            search_tool=tools["search_knowledge_base"],
+        )
+
+    versions_dir = Path(args.versions_dir) if args.versions_dir else DEFAULT_VERSIONS_DIR
+    repo_root = Path.cwd()
+
+    report = asyncio.run(
+        fixer_loop.run(
+            baseline_bundle=bundle,
+            versions_dir=versions_dir,
+            train_tasks=train_tasks,
+            val_tasks=val_tasks,
+            adapter_factory=lambda: RAGSnapshotAdapter(
+                embedding_provider=provider,
+                retrieval_config=domain_cfg.retrieval,
+            ),
+            execute_agent=_exec,
+            trials_per_task=args.trials,
+            create_git_branch=args.git_branch,
+            repo_root=repo_root,
+        )
+    )
+
+    p = report.promotion
+    border = "green" if p.promoted else "yellow"
+    verdict = "PROMOTED" if p.promoted else "REJECTED BY PROMOTION GATE"
+    console.print(
+        Panel(
+            f"[bold]{verdict}[/bold]\n"
+            f"Version: [cyan]{report.baseline_version}[/cyan] -> [cyan]{report.candidate_version}[/cyan]\n"
+            f"Validation Reward: {p.baseline_val_reward:.4f} -> {p.candidate_val_reward:.4f} "
+            f"(delta: {p.reward_delta:+.4f}, min required: +{p.min_required_gain:.2f})\n"
+            f"Latency delta: {p.latency_change_pct:+.1%} | Cost delta: {p.cost_change_pct:+.1%}\n"
+            f"Failure clusters: {len(report.failure_clusters)} | Patches applied: {len(report.patches_applied)}\n"
+            f"Git branch: {report.git_branch or 'n/a (local diff only)'}\n"
+            f"Audit report: [cyan]{report.audit_report_path}[/cyan]",
+            title=f"Six-Step Fixer Loop (run_id={report.run_id[:8]})",
+            border_style=border,
+        )
+    )
+
+    if p.reasons:
+        for reason in p.reasons:
+            console.print(f"  - {reason}")
+
+    return 0 if p.promoted else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rag-km",
@@ -496,6 +584,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg = sub.add_parser("regressions", help="Inspect captured Regression Candidate Queue.")
     p_reg.add_argument("--all", action="store_true", help="Include already promoted candidates.")
     p_reg.set_defaults(func=cmd_regressions)
+
+    p_fix = sub.add_parser(
+        "fix",
+        help="Run Six-Step Fixer Optimization Loop (vN -> vN+1 + git diff + audit_report.md).",
+    )
+    p_fix.add_argument("--trials", type=int, default=3, help="Variance trials per task (default: 3).")
+    p_fix.add_argument("--train-limit", type=int, default=None, help="Optional max train tasks.")
+    p_fix.add_argument("--val-limit", type=int, default=None, help="Optional max validation tasks.")
+    p_fix.add_argument(
+        "--git-branch",
+        action="store_true",
+        help="Create a dedicated Git branch (fixer/rag_km_agent-vN+1) for the candidate.",
+    )
+    p_fix.add_argument(
+        "--versions-dir",
+        default=None,
+        help="Override target versions directory (useful for isolated dry runs).",
+    )
+    p_fix.set_defaults(func=cmd_fix)
 
     return parser
 

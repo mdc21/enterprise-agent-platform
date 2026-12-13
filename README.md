@@ -22,23 +22,31 @@ enterprise-agent-platform/
 │       └── adapters/base.py               # Pluggable EnvironmentAdapter (setup, get_tools, capture_state)
 │
 └── agents/
-    └── rag_km_agent/                      # REFERENCE IMPLEMENTATION #1 (Enterprise RAG)
-        ├── config.py                      # Typed RAGDomainConfig & canonical AgentBundle loader
-        ├── models.py                      # DocumentChunk, RetrievedChunk, Citation, RAGTrace, RAGResponse
-        ├── embeddings.py                  # GeminiEmbeddingProvider (gemini-embedding-001) + local_hash fallback
-        ├── ingest.py                      # YAML-frontmatter Markdown loader & section-aware chunker
-        ├── local_rag.py                   # LocalRAGEnvironment (ChromaDB + BM25 + RRF) & RAGSnapshotAdapter
-        ├── generator.py                   # RAGGeneratorAgent integrated with AgentBundle & ExecutionBundle
-        ├── cli.py                         # `rag-km` CLI (ingest, query, --gated, eval-retrieval, benchmark, regressions)
-        ├── verifiers/rag_verifiers.py     # 5 RAG verifiers (Citation, Grounding, Recency, Completeness, Efficiency)
-        ├── fixer_plugins/retrieval_patch.py # Schema-validated `update_retrieval_config` domain patch tool
-        ├── versions/v1/                   # Immutable Git-tracked Agent Bundle
-        │   ├── manifest.yaml              # Agent ID, Execution Profile, Model Routing, SLA bounds, tool schemas
-        │   ├── prompts/                   # system.md, query_rewrite.md, few_shots.json
-        │   ├── domain_config.yaml         # RAG retrieval & embedding parameters
-        │   └── verifiers.yaml             # Verifier weights, thresholds/floors, modes, activation rules
-        ├── corpus/                        # 21 synthetic enterprise docs (3 version-conflict pairs + 2 RBAC restricted)
-        └── datasets/                      # 70/30 Golden Seed split: train.jsonl (21), val.jsonl (9), failures.jsonl, calibration_rubric.md
+    ├── rag_km_agent/                      # REFERENCE IMPLEMENTATION #1 (Enterprise RAG)
+    │   ├── config.py                      # Typed RAGDomainConfig & canonical AgentBundle loader
+    │   ├── models.py                      # DocumentChunk, RetrievedChunk, Citation, RAGTrace, RAGResponse
+    │   ├── embeddings.py                  # GeminiEmbeddingProvider (gemini-embedding-001) + local_hash fallback
+    │   ├── ingest.py                      # YAML-frontmatter Markdown loader & section-aware chunker
+    │   ├── local_rag.py                   # LocalRAGEnvironment (ChromaDB + BM25 + RRF) & RAGSnapshotAdapter
+    │   ├── generator.py                   # RAGGeneratorAgent integrated with AgentBundle & ExecutionBundle
+    │   ├── cli.py                         # `rag-km` CLI (ingest, query, --gated, benchmark, fix, regressions)
+    │   ├── verifiers/rag_verifiers.py     # 5 RAG verifiers (Citation, Grounding, Recency, Completeness, Efficiency)
+    │   ├── fixer_plugins/retrieval_patch.py # Schema-validated `update_retrieval_config` domain patch tool
+    │   ├── versions/v1/                   # Immutable Git-tracked Agent Bundle (manifest, prompts, domain_config, verifiers)
+    │   ├── corpus/                        # 21 synthetic enterprise docs (3 version-conflict pairs + 2 RBAC restricted)
+    │   └── datasets/                      # 70/30 Golden Seed split: train.jsonl (21), val.jsonl (9), failures.jsonl, calibration_rubric.md
+    │
+    └── it_crm_agent/                      # REFERENCE IMPLEMENTATION #2 (IT/CRM Ticketing & Refunds)
+        ├── mock_api_adapter.py            # ITCRMMockAPIAdapter (EnvironmentAdapter with REST retries & state tracking)
+        ├── agent.py                       # ITCRMAgent with Hook 1 Pre-Action RBAC/Policy Limit HITL Gate
+        ├── verifiers/crm_verifiers.py     # tool_policy_safety, state_mutation_accuracy, action_completeness
+        ├── fixer_plugins/retry_policy_patch.py # Schema-validated `update_retry_policy` domain patch tool
+        ├── versions/v1/                   # Async/Batch Agent Bundle (3 retries, tool_schemas with policy limits)
+        └── datasets/                      # 70/30 Golden Seed split: train.jsonl (7), val.jsonl (3)
+
+interface/
+├── api.py                                 # FastAPI Gateway (Online Gates, Traces, Regressions, Calibration)
+└── static/index.html                      # Interactive Trace & Eval Viewer Dashboard
 ```
 
 ## Quick Start
@@ -57,7 +65,7 @@ cp .env.example .env
 
 Edit `agents/rag_km_agent/versions/v1/manifest.yaml` (single source of truth for model routing):
 - **Generator:** `gemini/gemini-3.5-flash-lite`
-- **Cross-Model Judges & Fixer (default local zero-cost):** `ollama/qwen2.5-coder:7b` (or pull `ollama pull qwen2.5:7b` / `llama3.1:8b` for stronger general-policy reasoning)
+- **Cross-Model Judges & Fixer (default local zero-cost):** `ollama/llama3.1:8b` (`meta_llama` family, isolated from `google_gemini`)
 - **Fast Free-Tier Cloud Alternative (hits <800ms Interactive blocking budget):** Set `GROQ_API_KEY` in `.env` and switch `fast_judge_model` to `groq/llama-3.1-8b-instant` and `cross_model_judge_model` / `fixer_model` to `groq/llama-3.3-70b-versatile`.
 
 ### 3. Ingest & Run
@@ -80,6 +88,12 @@ rag-km --backend local_hash eval-retrieval --dataset val
 
 # Run N=3 variance-aware offline benchmark via RAGSnapshotAdapter
 rag-km --backend local_hash benchmark --dataset val --trials 3 --limit 2
+
+# Run Six-Step Fixer Loop (v1 -> v2 + Git branch + audit_report.md)
+rag-km fix --trials 3 --train-limit 5 --val-limit 3 --git-branch
+
+# Launch FastAPI Gateway & Interactive Trace Viewer UI (http://localhost:8000)
+uvicorn interface.api:app --reload --port 8000
 ```
 
 ### 4. Run Tests & Linter

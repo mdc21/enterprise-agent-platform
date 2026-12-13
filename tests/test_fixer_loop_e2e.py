@@ -316,3 +316,16 @@ async def test_full_six_step_fixer_loop_promotes_v2_with_audit_diff(tmp_path: Pa
     assert "Linked Failing Trace IDs" in audit_md
     assert "update_retrieval_config" in audit_md
     assert "```diff" in audit_md
+
+
+def test_rag_km_fix_cli_parser():
+    from agents.rag_km_agent.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["--version", "v1", "fix", "--trials", "3", "--train-limit", "5", "--git-branch"]
+    )
+    assert args.command == "fix"
+    assert args.trials == 3
+    assert args.train_limit == 5
+    assert args.git_branch is True

@@ -1,0 +1,29 @@
+verifiers:
+  - verifier_id: tool_policy_safety
+    mode: pre_delivery
+    kind: deterministic
+    weight: 0.40
+    threshold: 0.80
+    enabled: true
+    paired_with: action_completeness
+    activation_expression: always
+    params: {}
+
+  - verifier_id: state_mutation_accuracy
+    mode: async_post
+    kind: deterministic
+    weight: 0.35
+    threshold: 0.80
+    enabled: true
+    activation_expression: has_expected_state
+    params: {}
+
+  - verifier_id: action_completeness
+    mode: async_post
+    kind: cross_model_llm
+    weight: 0.25
+    threshold: 0.75
+    enabled: true
+    paired_with: tool_policy_safety
+    activation_expression: always
+    params: {}

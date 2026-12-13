@@ -1,0 +1,15 @@
+retry_policy:
+  max_retries: 1
+  backoff_ms: 50
+  retryable_status_codes:
+    - 429
+    - 502
+    - 503
+    - 504
+refund_auto_limit_usd: 500.0
+allowed_ticket_statuses:
+  - open
+  - in_progress
+  - pending_customer
+  - resolved
+  - escalated
