@@ -444,7 +444,11 @@ def cmd_regressions(args: argparse.Namespace) -> int:
 
 def cmd_fix(args: argparse.Namespace) -> int:
     """Run the live Six-Step Fixer Optimization Loop (vN -> vN+1 + git diff + audit_report.md)."""
-    bundle = load_agent_bundle(version=args.version)
+    versions_dir = Path(args.versions_dir) if args.versions_dir else DEFAULT_VERSIONS_DIR
+    load_from_dir = (
+        versions_dir if (versions_dir / args.version / "manifest.yaml").exists() else DEFAULT_VERSIONS_DIR
+    )
+    bundle = load_agent_bundle(version=args.version, versions_dir=load_from_dir)
     domain_cfg = parse_rag_domain_config(bundle)
     train_tasks = load_benchmark_tasks(DEFAULT_DATASETS_DIR / "train.jsonl")
     val_tasks = load_benchmark_tasks(DEFAULT_DATASETS_DIR / "val.jsonl")
@@ -479,7 +483,6 @@ def cmd_fix(args: argparse.Namespace) -> int:
             search_tool=tools["search_knowledge_base"],
         )
 
-    versions_dir = Path(args.versions_dir) if args.versions_dir else DEFAULT_VERSIONS_DIR
     repo_root = Path.cwd()
 
     report = asyncio.run(

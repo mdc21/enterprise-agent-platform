@@ -94,6 +94,13 @@ def test_fixer_tools_enforce_schema_token_cap_and_reject_unknown_tools():
             PatchAction(tool_name="update_retrieval_config", arguments={"top_k": 999}),
         )
 
+    # 6. No-op patch (all parameters already equal current values) rejected
+    with pytest.raises(PatchValidationError, match="No-op patch rejected"):
+        registry.apply_patch(
+            bundle,
+            PatchAction(tool_name="update_retrieval_config", arguments={"recency_half_life_days": 365}),
+        )
+
 
 def test_promotion_gate_enforces_all_three_conditions():
     baseline = load_agent_bundle("v1")

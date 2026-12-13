@@ -23,11 +23,16 @@ def _apply_update_retry_policy(bundle: AgentBundle, args: BaseModel) -> tuple[Ag
 
     current_domain = dict(bundle.domain_config or {})
     current_retry = dict(current_domain.get("retry_policy", {}))
-    validated = APIRetryPolicy.model_validate({**current_retry, **updates})
+    effective_updates = {k: v for k, v in updates.items() if current_retry.get(k) != v}
+    if not effective_updates:
+        raise PatchValidationError(
+            "No-op patch rejected: all specified retry_policy parameters already match current values."
+        )
+    validated = APIRetryPolicy.model_validate({**current_retry, **effective_updates})
     current_domain["retry_policy"] = validated.model_dump(mode="json")
 
     updated_bundle = bundle.model_copy(update={"domain_config": current_domain})
-    desc = ", ".join(f"{k}={v!r}" for k, v in updates.items())
+    desc = ", ".join(f"{k}={v!r}" for k, v in effective_updates.items())
     return updated_bundle, f"Updated API retry_policy in domain_config.yaml: {desc}."
 
 

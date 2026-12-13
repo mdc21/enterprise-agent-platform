@@ -36,7 +36,12 @@ def _apply_update_retrieval_config(
 
     current_domain = dict(bundle.domain_config or {})
     current_retrieval = dict(current_domain.get("retrieval", {}))
-    merged = {**current_retrieval, **updates}
+    effective_updates = {k: v for k, v in updates.items() if current_retrieval.get(k) != v}
+    if not effective_updates:
+        raise PatchValidationError(
+            "No-op patch rejected: all specified retrieval parameters already match current values."
+        )
+    merged = {**current_retrieval, **effective_updates}
 
     # Validate merged config against RetrievalConfig schema (enforces bounds & types)
     validated = RetrievalConfig.model_validate(merged)
@@ -45,7 +50,7 @@ def _apply_update_retrieval_config(
 
     current_domain["retrieval"] = validated.model_dump(mode="json")
     updated_bundle = bundle.model_copy(update={"domain_config": current_domain})
-    changed_desc = ", ".join(f"{k}={v!r}" for k, v in updates.items())
+    changed_desc = ", ".join(f"{k}={v!r}" for k, v in effective_updates.items())
     return updated_bundle, f"Updated retrieval config in domain_config.yaml: {changed_desc}."
 
 

@@ -12,9 +12,9 @@ execution_profile:
   enable_mid_run_abort: false
 model_routing:
   generator_model: gemini/gemini-3.5-flash-lite
-  fast_judge_model: ollama/llama3.1:8b
-  cross_model_judge_model: ollama/llama3.1:8b
-  fixer_model: ollama/llama3.1:8b
+  fast_judge_model: groq/llama-3.1-8b-instant
+  cross_model_judge_model: groq/llama-3.3-70b-versatile
+  fixer_model: groq/llama-3.3-70b-versatile
   temperature: 0.1
   max_output_tokens: 1024
   enforce_cross_model_isolation: true

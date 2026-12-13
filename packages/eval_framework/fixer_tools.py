@@ -245,7 +245,7 @@ class FixerToolRegistry:
         updated_bundle, summary = spec.handler(bundle, validated_args)
         applied_patch = patch.model_copy(
             update={
-                "arguments": validated_args.model_dump(mode="json"),
+                "arguments": validated_args.model_dump(mode="json", exclude_none=True),
                 "applied": True,
                 "summary": summary,
             }

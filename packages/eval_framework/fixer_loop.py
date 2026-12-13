@@ -398,9 +398,18 @@ class FixerOptimizationLoop:
 
         system_prompt = (
             "You are an Enterprise Agent Fixer Architect. Diagnose the root causes of the "
-            "provided Train Suite failure clusters and propose minimal, targeted patches "
-            "using ONLY the declared schema-validated patch tools. Never invent unregistered "
-            "tools. Output strictly JSON of the form:\n"
+            "provided Train Suite failure clusters and propose minimal, high-impact patches "
+            "using ONLY the declared schema-validated patch tools.\n"
+            "Rules:\n"
+            "1. Inspect `current_domain_config` and `prompt_files` carefully before proposing edits.\n"
+            "2. Directly address the root cause cited in `sample_explanations` (e.g., incorrect "
+            "boolean flags, thresholds, retry limits, or missing prompt instructions).\n"
+            "3. NEVER emit no-op patches that set a parameter to its already-current value.\n"
+            "4. In `arguments`, include ONLY the specific fields you are changing (omit unchanged "
+            "fields rather than passing null).\n"
+            "5. Populate `target_trace_ids` with the exact failing trace IDs from the cluster.\n"
+            "6. Never invent unregistered tools.\n"
+            "Output strictly JSON of the form:\n"
             '{"patches": [{"tool_name": "...", "arguments": {...}, '
             '"target_trace_ids": ["..."], "rationale": "..."}]}'
         )

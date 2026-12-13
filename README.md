@@ -65,8 +65,9 @@ cp .env.example .env
 
 Edit `agents/rag_km_agent/versions/v1/manifest.yaml` (single source of truth for model routing):
 - **Generator:** `gemini/gemini-3.5-flash-lite`
-- **Cross-Model Judges & Fixer (default local zero-cost):** `ollama/llama3.1:8b` (`meta_llama` family, isolated from `google_gemini`)
-- **Fast Free-Tier Cloud Alternative (hits <800ms Interactive blocking budget):** Set `GROQ_API_KEY` in `.env` and switch `fast_judge_model` to `groq/llama-3.1-8b-instant` and `cross_model_judge_model` / `fixer_model` to `groq/llama-3.3-70b-versatile`.
+- **Fast Blocking Judge (default, <800ms Interactive SLA):** `groq/llama-3.1-8b-instant` (`meta_llama`, isolated from `google_gemini`)
+- **Cross-Model Async Judges & Fixer (default):** `groq/llama-3.3-70b-versatile`
+- **Offline Local Alternative:** Switch judge/fixer fields in `manifest.yaml` to `ollama/llama3.1:8b` (requires no API key).
 
 ### 3. Ingest & Run
 
