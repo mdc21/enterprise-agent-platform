@@ -228,8 +228,8 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
         }
 
     def capture_state(self) -> dict[str, Any]:
-        """Export full final CRM/IT environment state for post-run verification, then tear down."""
-        state = {
+        """Export full final CRM/IT environment state for verification (side-effect-free)."""
+        return {
             "adapter_type": "it_crm_mock_api",
             "tickets": copy.deepcopy(self._tickets),
             "refunds": copy.deepcopy(self._refunds),
@@ -238,8 +238,6 @@ class ITCRMMockAPIAdapter(EnvironmentAdapter):
             "total_api_calls": len(self._api_calls),
             "failed_api_calls": sum(1 for c in self._api_calls if not c["ok"]),
         }
-        self.teardown()
-        return state
 
     def teardown(self) -> None:
         self._tickets = {}

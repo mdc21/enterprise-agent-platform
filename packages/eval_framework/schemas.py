@@ -14,7 +14,36 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+CURRENT_SCHEMA_VERSION = "1.0"
+SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
+
+
+def validate_schema_version(value: str) -> str:
+    cleaned = str(value).strip()
+    if cleaned not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported schema_version '{cleaned}'. Supported: {sorted(SUPPORTED_SCHEMA_VERSIONS)}. "
+            "See docs/SCHEMA_MIGRATIONS.md for upgrade guidance."
+        )
+    return cleaned
+
+
+def migrate_manifest_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade legacy pre-Phase-4 manifests (without schema_version) to 1.0."""
+    data = dict(raw)
+    if "schema_version" not in data or not data["schema_version"]:
+        data["schema_version"] = CURRENT_SCHEMA_VERSION
+    return data
+
+
+def migrate_execution_bundle_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade legacy pre-Phase-4 ExecutionBundles (without schema_version) to 1.0."""
+    data = dict(raw)
+    if "schema_version" not in data or not data["schema_version"]:
+        data["schema_version"] = CURRENT_SCHEMA_VERSION
+    return data
 
 ExecutionProfileMode = Literal["interactive", "async_batch"]
 VerifierMode = Literal["pre_action", "pre_delivery", "async_post"]
@@ -88,6 +117,7 @@ class FewShotExample(BaseModel):
 class AgentManifest(BaseModel):
     """Top-level manifest.yaml for an immutable Agent Bundle."""
 
+    schema_version: str = Field(default=CURRENT_SCHEMA_VERSION)
     agent_id: str
     version: str
     description: str = ""
@@ -102,6 +132,11 @@ class AgentManifest(BaseModel):
         description="Domain-specific safe fallback message delivered when Hook 2 fails closed.",
     )
     tool_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_sv(cls, v: str) -> str:
+        return validate_schema_version(v)
 
 
 class ToolPolicyConfig(BaseModel):
@@ -196,7 +231,9 @@ class AgentBundle(BaseModel):
             raise FileNotFoundError(f"AgentBundle manifest.yaml not found at {manifest_path}")
 
         manifest = AgentManifest.model_validate(
-            yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+            migrate_manifest_dict(
+                yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+            )
         )
 
         prompts_dir = root / "prompts"
@@ -382,7 +419,13 @@ class TrajectoryStep(BaseModel):
 class ExecutionBundle(BaseModel):
     """Canonical execution artifact graded by VerifierEngine (Online & Offline)."""
 
+    schema_version: str = Field(default=CURRENT_SCHEMA_VERSION)
     trace_id: str = Field(default_factory=lambda: str(uuid4()))
+
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_sv(cls, v: str) -> str:
+        return validate_schema_version(v)
     timestamp: str = Field(default_factory=utc_now_iso)
     agent_id: str
     agent_version: str

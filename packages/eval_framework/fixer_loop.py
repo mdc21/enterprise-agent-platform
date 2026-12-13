@@ -18,7 +18,7 @@ import random
 import re
 import secrets
 import statistics
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -29,6 +29,7 @@ from eval_framework.audit import (
     try_create_git_branch,
     write_audit_report,
 )
+from eval_framework.contracts import OfflineAgentExecutor
 from eval_framework.fixer_tools import FixerToolRegistry, PatchValidationError
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.provenance import (
@@ -42,7 +43,6 @@ from eval_framework.schemas import (
     AgentBundle,
     BenchmarkReport,
     BenchmarkTask,
-    ExecutionBundle,
     FailureCluster,
     FixerRunReport,
     PatchAction,
@@ -58,11 +58,6 @@ from eval_framework.verifier_engine import VerifierEngine
 from eval_framework.version_registry import VersionRegistry
 
 logger = logging.getLogger(__name__)
-
-OfflineAgentExecutor = Callable[
-    [AgentBundle, BenchmarkTask, dict[str, Callable[..., Any]]],
-    Awaitable[ExecutionBundle],
-]
 
 # Backward-compatible alias pointing to Statistical Gate v2
 evaluate_promotion_gate = evaluate_statistical_gate_v2
@@ -182,7 +177,7 @@ class VarianceBenchmarkRunner:
         """
         try:
             adapter = adapter_factory()
-            adapter.setup(
+            await adapter.asetup(
                 {
                     "task_id": task.id,
                     "trial_index": trial_idx,
@@ -190,10 +185,11 @@ class VarianceBenchmarkRunner:
                 }
             )
             try:
-                tools = adapter.get_tools()
+                tools = await adapter.aget_tools()
                 exec_bundle = await execute_agent(agent_bundle, task, tools)
+                final_state = await adapter.acapture_state()
             finally:
-                final_state = adapter.capture_state()
+                await adapter.ateardown()
 
             exec_bundle.environment = "offline_eval"
             exec_bundle.task_id = task.id

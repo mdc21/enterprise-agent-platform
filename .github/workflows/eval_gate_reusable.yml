@@ -1,0 +1,252 @@
+name: Reusable Tiered Eval & Promotion Gate
+
+on:
+  workflow_call:
+    inputs:
+      run_t1:
+        description: "Run T1 offline deterministic evaluation for affected agents"
+        required: false
+        type: boolean
+        default: true
+      run_t2:
+        description: "Run T2 live N=3 gate (only on non-fork fixer/*, labeled, or manual runs)"
+        required: false
+        type: boolean
+        default: false
+      cost_cap_usd:
+        description: "Maximum LLM spend cap for T2 live gate runs"
+        required: false
+        type: string
+        default: "1.50"
+      base_ref:
+        description: "Git base ref for diffing immutability and affected agents"
+        required: false
+        type: string
+        default: "origin/main"
+    secrets:
+      GEMINI_API_KEY:
+        required: false
+      GROQ_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: eval-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------
+  # T0: Every PR — lint, unit/contract/isolation tests, immutability,
+  # protected-file detection (CODEOWNERS), and secret scanning.
+  # ------------------------------------------------------------------
+  t0-integrity:
+    name: T0 — Lint, Tests, Isolation & Immutability
+    runs-on: ubuntu-latest
+    outputs:
+      affected_agents: ${{ steps.discover.outputs.agents }}
+      protected_changed: ${{ steps.protected.outputs.requires_review }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install platform and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./packages/eval_framework
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check packages agents interface scripts tests
+
+      - name: Verify eval_framework AST isolation
+        run: pytest -v tests/test_framework_isolation.py
+
+      - name: Run full test suite (Waves 0–3 + Wave A contracts)
+        run: pytest -v
+
+      - name: Enforce immutable bundle versions (no edits to existing versions/vN/)
+        if: github.event_name == 'pull_request'
+        run: python scripts/ci_checks.py --base-ref "${{ inputs.base_ref }}" bundle-immutability
+
+      - name: Detect protected policy/security file changes (requires CODEOWNERS)
+        id: protected
+        if: github.event_name == 'pull_request'
+        run: |
+          out=$(python scripts/ci_checks.py --base-ref "${{ inputs.base_ref }}" protected-files-check)
+          echo "$out"
+          req=$(python -c "import json,sys; print(str(json.loads(sys.argv[1])['requires_codeowners_review']).lower())" "$out")
+          echo "requires_review=$req" >> "$GITHUB_OUTPUT"
+          if [ "$req" = "true" ]; then
+            echo "::warning::Protected policy/evaluator/security files modified — CODEOWNERS approval required."
+          fi
+
+      - name: Discover affected agents dynamically from AgentRegistry
+        id: discover
+        run: |
+          out=$(python scripts/ci_checks.py --base-ref "${{ inputs.base_ref }}" discover-affected-agents)
+          echo "$out"
+          agents=$(python -c "import json,sys; print(json.dumps(json.loads(sys.argv[1])['agents']))" "$out")
+          echo "agents=$agents" >> "$GITHUB_OUTPUT"
+
+  t0-secret-scan:
+    name: T0 — Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --config=.gitleaks.toml --redact
+
+  # ------------------------------------------------------------------
+  # T1: PRs touching agents/** — Offline deterministic gate (local_hash
+  # + cassettes/mocks). Maps exit 0=pass, 2=fail, 3=neutral/needs-human.
+  # Never uses pull_request_target with secrets.
+  # ------------------------------------------------------------------
+  t1-offline-gate:
+    name: T1 — Offline Agent Gate & PR Verdict
+    needs: t0-integrity
+    if: ${{ inputs.run_t1 && needs.t0-integrity.outputs.affected_agents != '[]' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./packages/eval_framework
+          pip install -e ".[dev]"
+
+      - name: Run offline T1 gate for each discovered agent
+        id: run_t1
+        run: |
+          mkdir -p /tmp/ci_verdicts
+          overall_code=0
+          echo "## Automated Eval Gate Verdict (T1 Offline)" > /tmp/ci_verdicts/summary.md
+          echo "" >> /tmp/ci_verdicts/summary.md
+          for agent in $(python -c 'import json,sys; print(" ".join(json.loads(sys.argv[1])))' '${{ needs.t0-integrity.outputs.affected_agents }}'); do
+            set +e
+            agentctl ci-gate "$agent" --tier t1 --limit 5 --output-md "/tmp/ci_verdicts/${agent}.md"
+            rc=$?
+            set -e
+            cat "/tmp/ci_verdicts/${agent}.md" >> /tmp/ci_verdicts/summary.md
+            echo "" >> /tmp/ci_verdicts/summary.md
+            if [ "$rc" -eq 2 ]; then
+              overall_code=2
+            elif [ "$rc" -eq 3 ] && [ "$overall_code" -ne 2 ]; then
+              overall_code=3
+            elif [ "$rc" -ne 0 ] && [ "$overall_code" -eq 0 ]; then
+              overall_code=$rc
+            fi
+          done
+          echo "exit_code=$overall_code" >> "$GITHUB_OUTPUT"
+          cat /tmp/ci_verdicts/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post PR verdict comment
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('/tmp/ci_verdicts/summary.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Map Statistical Gate exit code (0=pass, 2=fail, 3=neutral/needs-human)
+        run: |
+          rc="${{ steps.run_t1.outputs.exit_code }}"
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::T1 gate REJECTED candidate (exit 2)."
+            exit 2
+          elif [ "$rc" -eq 3 ]; then
+            echo "::warning::T1 gate returned INCONCLUSIVE (exit 3) — neutral status, human review required."
+            exit 0
+          fi
+
+  # ------------------------------------------------------------------
+  # T2: Live N=3 Gate — ONLY on non-fork fixer/*, labeled, or manual
+  # dispatch with explicit cost cap & concurrency group.
+  # ------------------------------------------------------------------
+  t2-live-gate:
+    name: T2 — Live N=3 Promotion Gate (Cost-Capped)
+    needs: t0-integrity
+    if: >-
+      inputs.run_t2 &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.t0-integrity.outputs.affected_agents != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./packages/eval_framework
+          pip install -e ".[dev]"
+
+      - name: Run live N=3 T2 gate with cost cap
+        id: run_t2
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          mkdir -p /tmp/ci_t2
+          overall_code=0
+          for agent in $(python -c 'import json,sys; print(" ".join(json.loads(sys.argv[1])))' '${{ needs.t0-integrity.outputs.affected_agents }}'); do
+            set +e
+            agentctl ci-gate "$agent" --tier t2 --trials 3 --cost-cap-usd "${{ inputs.cost_cap_usd }}" --output-md "/tmp/ci_t2/${agent}.md"
+            rc=$?
+            set -e
+            cat "/tmp/ci_t2/${agent}.md" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -eq 2 ]; then
+              overall_code=2
+            elif [ "$rc" -eq 3 ] && [ "$overall_code" -ne 2 ]; then
+              overall_code=3
+            fi
+          done
+          echo "exit_code=$overall_code" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce T2 exit code (0=promote, 2=reject, 3=inconclusive/needs-human)
+        run: |
+          rc="${{ steps.run_t2.outputs.exit_code }}"
+          if [ "$rc" -eq 2 ]; then
+            exit 2
+          elif [ "$rc" -eq 3 ]; then
+            echo "::warning::T2 live gate returned INCONCLUSIVE (exit 3) — neutral status, human review required."
+            exit 0
+          fi

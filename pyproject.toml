@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "enterprise-agent-platform"
-version = "0.3.5"
+version = "0.4.0"
 description = "Enterprise Agent Platform with Reference RAG KM & IT/CRM Agents and FastAPI Gateway"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,8 +26,14 @@ dev = [
 ]
 
 [project.scripts]
+agentctl = "eval_framework.agentctl:main"
 rag-km = "agents.rag_km_agent.cli:main"
+it-crm = "agents.it_crm_agent.cli:main"
 eval-framework = "eval_framework.cli:main"
+
+[project.entry-points."eval_framework.agents"]
+rag_km_agent = "agents.rag_km_agent.plugin:get_plugin"
+it_crm_agent = "agents.it_crm_agent.plugin:get_plugin"
 
 [tool.setuptools]
 packages = [

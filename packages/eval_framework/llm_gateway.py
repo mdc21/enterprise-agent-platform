@@ -228,6 +228,8 @@ class LLMGateway:
         base_backoff_seconds: float = 0.5,
         max_backoff_seconds: float = 15.0,
         jitter_ratio: float = 0.25,
+        cassette_store: Any | None = None,
+        cost_cap_usd: float | None = None,
     ) -> None:
         self.ollama_base_url = (
             ollama_base_url or os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
@@ -239,6 +241,9 @@ class LLMGateway:
         self.base_backoff_seconds = base_backoff_seconds
         self.max_backoff_seconds = max_backoff_seconds
         self.jitter_ratio = jitter_ratio
+        self.cassette_store = cassette_store
+        self.cost_cap_usd = cost_cap_usd
+        self.total_cost_usd: float = 0.0
 
     def _compute_retry_delay(
         self, attempt: int, retry_after_seconds: float | None = None
@@ -282,6 +287,28 @@ class LLMGateway:
         family = extract_model_family(model_spec)
         timeout = timeout_seconds or self.timeout_seconds
         last_retry_delays: list[float] = []
+
+        # Cassette replay (CI T1 deterministic offline mode)
+        if self.cassette_store is not None and self.cassette_store.mode in {"replay", "auto"}:
+            cached = self.cassette_store.get(
+                model_spec=model_spec,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_mode=json_mode,
+            )
+            if cached is not None:
+                return cached
+            if self.cassette_store.mode == "replay":
+                from eval_framework.cassettes import CassetteMissError
+
+                raise CassetteMissError(
+                    f"Cassette miss in replay mode for model '{model_spec}'."
+                )
+
+        if self.cost_cap_usd is not None and self.total_cost_usd >= self.cost_cap_usd:
+            raise RuntimeError(
+                f"LLMGateway cost cap exceeded: ${self.total_cost_usd:.4f} >= ${self.cost_cap_usd:.4f}."
+            )
 
         self.circuit_breaker.before_call(provider)
 
@@ -368,9 +395,21 @@ class LLMGateway:
                     )
 
                 self.circuit_breaker.record_success(provider)
+                self.total_cost_usd = round(self.total_cost_usd + result.cost_usd, 8)
                 if last_retry_delays:
                     result.raw_metadata["retry_count"] = len(last_retry_delays)
                     result.raw_metadata["retry_delays_s"] = [round(d, 4) for d in last_retry_delays]
+                if self.cassette_store is not None and self.cassette_store.mode in {
+                    "record",
+                    "auto",
+                }:
+                    self.cassette_store.save(
+                        model_spec=model_spec,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        json_mode=json_mode,
+                        response=result,
+                    )
                 return result
             except Exception as exc:
                 is_retryable, retry_after = self._extract_retryable(exc)

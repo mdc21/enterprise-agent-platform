@@ -1,51 +1,39 @@
-name: Minimal CI
+name: Platform CI & Tiered Promotion Gate
 
 on:
   push:
-    branches: [main]
+    branches: [main, "fixer/**"]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      run_t2:
+        description: "Run live N=3 T2 gate"
+        type: boolean
+        default: false
+      cost_cap_usd:
+        description: "Cost cap in USD for T2 live gate"
+        type: string
+        default: "1.50"
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
-  lint-and-test:
-    name: Ruff, Pytest & Framework Isolation
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install project and dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
-      - name: Lint with ruff
-        run: ruff check packages agents interface tests
-
-      - name: Verify eval_framework isolation
-        run: pytest -v tests/test_framework_isolation.py
-
-      - name: Run full test suite (with strict Wave 0 xfail tracking)
-        run: pytest -v
-
-  secret-scan:
-    name: Secret Scan (Gitleaks)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          args: --config=.gitleaks.toml --redact
+  eval-gate:
+    uses: ./.github/workflows/eval_gate_reusable.yml
+    with:
+      run_t1: true
+      run_t2: >-
+        ${{
+          (github.event_name == 'workflow_dispatch' && inputs.run_t2) ||
+          startsWith(github.head_ref, 'fixer/') ||
+          startsWith(github.ref_name, 'fixer/') ||
+          contains(github.event.pull_request.labels.*.name, 'run-live-gate')
+        }}
+      cost_cap_usd: ${{ inputs.cost_cap_usd || '1.50' }}
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}

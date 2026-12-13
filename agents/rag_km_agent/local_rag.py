@@ -12,14 +12,18 @@ import logging
 import math
 import os
 import re
+import threading
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import chromadb
 from chromadb.errors import NotFoundError
 from rank_bm25 import BM25Okapi
+
+_CHROMA_EPHEMERAL_LOCK = threading.Lock()
 
 from agents.rag_km_agent.config import (
     ACCESS_LEVEL_HIERARCHY,
@@ -659,19 +663,23 @@ class RAGSnapshotAdapter(EnvironmentAdapter):
             if "reference_date" in task_seed
             else self.reference_date
         )
-        collection = f"snapshot_{task_seed.get('task_id', 'eval')}_{task_seed.get('trial_index', 0)}"
+        collection = (
+            f"snapshot_{task_seed.get('task_id', 'eval')}_"
+            f"{task_seed.get('trial_index', 0)}_{uuid4().hex[:8]}"
+        )
 
-        self._env = LocalRAGEnvironment(
-            embedding_provider=self.embedding_provider,
-            collection_name=collection,
-            in_memory=True,
-            reference_date=seed_ref_date,
-        )
-        self._env.ingest_corpus(
-            corpus_dir=seed_corpus,
-            config=self.retrieval_config,
-            reset=True,
-        )
+        with _CHROMA_EPHEMERAL_LOCK:
+            self._env = LocalRAGEnvironment(
+                embedding_provider=self.embedding_provider,
+                collection_name=collection,
+                in_memory=True,
+                reference_date=seed_ref_date,
+            )
+            self._env.ingest_corpus(
+                corpus_dir=seed_corpus,
+                config=self.retrieval_config,
+                reset=True,
+            )
 
         # Deterministic fingerprint of frozen snapshot chunks for audit traceability
         hasher = hashlib.sha256()
@@ -696,12 +704,13 @@ class RAGSnapshotAdapter(EnvironmentAdapter):
             filters: RetrievalFilter | None = None,
             reranker_model: str | None = None,
         ) -> tuple[list[RetrievedChunk], dict[str, Any]]:
-            hits, applied = env.retrieve(
-                query=query,
-                config=config or self.retrieval_config,
-                filters=filters,
-                reranker_model=reranker_model,
-            )
+            with _CHROMA_EPHEMERAL_LOCK:
+                hits, applied = env.retrieve(
+                    query=query,
+                    config=config or self.retrieval_config,
+                    filters=filters,
+                    reranker_model=reranker_model,
+                )
             self._call_history.append(
                 {
                     "tool": "search_knowledge_base",
@@ -716,21 +725,20 @@ class RAGSnapshotAdapter(EnvironmentAdapter):
         return {"search_knowledge_base": search_knowledge_base}
 
     def capture_state(self) -> dict[str, Any]:
-        """Export frozen snapshot state & retrieval call history, then tear down."""
+        """Export frozen snapshot state & retrieval call history (side-effect-free)."""
         if self._env is None:
             return {"snapshot_initialized": False}
         stats = self._env.stats()
-        state = {
+        return {
             "adapter_type": "rag_snapshot",
             "snapshot_hash": self._snapshot_hash,
             "task_seed": self._task_seed,
             "index_stats": stats,
             "retrieval_calls": list(self._call_history),
         }
-        self.teardown()
-        return state
 
     def teardown(self) -> None:
         if self._env is not None:
-            self._env.reset()
-            self._env = None
+            with _CHROMA_EPHEMERAL_LOCK:
+                self._env.reset()
+                self._env = None

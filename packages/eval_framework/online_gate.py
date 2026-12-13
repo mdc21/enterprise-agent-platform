@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from eval_framework.contracts import AgentTurnCallback
 from eval_framework.schemas import (
     AgentBundle,
     EvaluationRecord,
@@ -96,7 +97,8 @@ class OnlineGateOutcome(BaseModel):
     async_eval_scheduled: bool = False
 
 
-AgentTurnCallback = Callable[[str, str | None, int], Awaitable[ExecutionBundle]]
+# Re-exported formal Protocol from eval_framework.contracts
+__all__ = ["DEFAULT_FALLBACK_MESSAGE", "SAFE_FALLBACK_MESSAGE", "AgentTurnCallback", "OnlineGateMiddleware", "OnlineGateOutcome", "PreActionDecision", "ToolExecutionBlockedError", "compute_idempotency_key"]
 
 
 def _resolve_tool_policy(tool_name: str, agent_bundle: AgentBundle) -> dict[str, Any]:
@@ -543,9 +545,21 @@ class OnlineGateMiddleware:
 
         assert bundle is not None and pre_eval is not None
 
-        # Persist trace + pre-delivery verdict off the event loop (PII-redacted for production)
-        await self.trace_store.asave_trace(bundle)
-        await self.trace_store.asave_evaluation(pre_eval)
+        # Persist trace + pre-delivery verdict off the event loop (PII-redacted for production).
+        # Design Decision #6: A store outage MUST NOT fail or block a user request on the online path.
+        try:
+            await self.trace_store.asave_trace(bundle)
+            await self.trace_store.asave_evaluation(pre_eval)
+        except Exception as exc:  # noqa: BLE001 - online path must never fail on store outage
+            logger.warning(
+                "TraceStore write failed on online path for trace %s: %s (continuing with degraded assurance)",
+                bundle.trace_id,
+                exc,
+            )
+            if bundle.assurance_level == "full":
+                bundle.assurance_level = "degraded"
+            if "store_write_failed" not in bundle.degraded_reasons:
+                bundle.degraded_reasons.append("store_write_failed")
 
         if schedule_async_grading:
             task = asyncio.create_task(

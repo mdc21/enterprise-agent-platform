@@ -1,0 +1,59 @@
+name: Nightly A/A Noise & Active Drift Check
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      use_mock:
+        description: "Run offline mock check instead of live LLM providers"
+        type: boolean
+        default: true
+      cost_cap_usd:
+        description: "Max LLM spend per agent"
+        type: string
+        default: "1.50"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-health
+  cancel-in-progress: false
+
+jobs:
+  aa-and-drift:
+    name: Nightly A/A Noise Calibration & Drift Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./packages/eval_framework
+          pip install -e ".[dev]"
+
+      - name: Run A/A noise check and active drift check for all discovered agents
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          agents=$(agentctl list-agents | python -c "import json,sys; print(' '.join(a['agent_id'] for a in json.load(sys.stdin)['agents']))")
+          mock_flag=""
+          if [ "${{ inputs.use_mock }}" = "true" ] || [ -z "$GEMINI_API_KEY" ]; then
+            mock_flag="--mock"
+          fi
+          for agent in $agents; do
+            echo "=== A/A Calibration: $agent ==="
+            agentctl aa-check "$agent" --trials 2 --limit 10 --cost-cap-usd "${{ inputs.cost_cap_usd || '1.50' }}" $mock_flag
+            echo "=== Active Drift Check: $agent ==="
+            agentctl drift-check "$agent" --min-reward 0.70 --trials 1 --limit 10 --cost-cap-usd "${{ inputs.cost_cap_usd || '1.50' }}" $mock_flag
+          done

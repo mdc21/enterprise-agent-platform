@@ -1,0 +1,8 @@
+# Protected policy, evaluator, active alias, and security-critical files require CODEOWNERS approval.
+agents/*/versions/*/policy/        @mdc21
+agents/*/active.yaml               @mdc21
+packages/eval_framework/auth.py    @mdc21
+packages/eval_framework/statistical_gate.py @mdc21
+packages/eval_framework/version_registry.py @mdc21
+.github/CODEOWNERS                 @mdc21
+.github/workflows/                 @mdc21

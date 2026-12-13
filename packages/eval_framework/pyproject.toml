@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eval-framework"
-version = "0.3.5"
+version = "0.4.0"
 description = "Domain-agnostic Enterprise Agent Evaluation, Guardrail, and Self-Healing Core"
 requires-python = ">=3.10"
 dependencies = [
@@ -26,6 +26,7 @@ dev = [
 
 [project.scripts]
 eval-framework = "eval_framework.cli:main"
+agentctl = "eval_framework.agentctl:main"
 
 [tool.setuptools]
 packages = [

@@ -183,11 +183,24 @@ class TraceStore(ABC):
     def verify_audit_chain(self) -> AuditChainVerification:
         """Cryptographically verify both SQLite audit_events and audit_trail.jsonl."""
 
-    # Async off-event-loop wrappers (Wave 3 Item 10)
+    # Full Async TraceStore Interface (Phase 4 Wave A — Item A2)
     async def asave_trace(
         self, bundle: ExecutionBundle, *, redact_pii: bool | None = None
     ) -> str:
         return await asyncio.to_thread(self.save_trace, bundle, redact_pii=redact_pii)
+
+    async def aget_trace(self, trace_id: str) -> ExecutionBundle | None:
+        return await asyncio.to_thread(self.get_trace, trace_id)
+
+    async def aget_trace_revisions(self, trace_id: str) -> list[ExecutionBundle]:
+        return await asyncio.to_thread(self.get_trace_revisions, trace_id)
+
+    async def alist_traces(
+        self, *, agent_version: str | None = None, limit: int = 100
+    ) -> list[ExecutionBundle]:
+        return await asyncio.to_thread(
+            self.list_traces, agent_version=agent_version, limit=limit
+        )
 
     async def asave_evaluation(
         self,
@@ -203,14 +216,136 @@ class TraceStore(ABC):
             calibration_sample_rate=calibration_sample_rate,
         )
 
-    async def acreate_approval(self, record: HITLApprovalRecord) -> str:
-        return await asyncio.to_thread(self.create_approval, record)
+    async def aget_evaluations(self, trace_id: str) -> list[EvaluationRecord]:
+        return await asyncio.to_thread(self.get_evaluations, trace_id)
 
     async def aenqueue_regression_candidate(self, candidate: RegressionCandidate) -> str:
         return await asyncio.to_thread(self.enqueue_regression_candidate, candidate)
 
+    async def alist_regression_candidates(
+        self, *, include_promoted: bool = False
+    ) -> list[RegressionCandidate]:
+        return await asyncio.to_thread(
+            self.list_regression_candidates, include_promoted=include_promoted
+        )
+
+    async def areview_regression_candidate(
+        self,
+        candidate_id: str,
+        *,
+        reviewer_id: str,
+        decision: Literal["approved", "rejected"],
+        notes: str = "",
+    ) -> RegressionCandidate:
+        return await asyncio.to_thread(
+            self.review_regression_candidate,
+            candidate_id,
+            reviewer_id=reviewer_id,
+            decision=decision,
+            notes=notes,
+        )
+
+    async def apromote_regression_candidate_to_jsonl(
+        self,
+        candidate_id: str,
+        target_jsonl: Path | str,
+        *,
+        actor_id: str = "system",
+    ) -> RegressionCandidate:
+        return await asyncio.to_thread(
+            self.promote_regression_candidate_to_jsonl,
+            candidate_id,
+            target_jsonl,
+            actor_id=actor_id,
+        )
+
+    async def alist_calibration_items(
+        self, *, status: str | None = None
+    ) -> list[CalibrationAuditItem]:
+        return await asyncio.to_thread(self.list_calibration_items, status=status)
+
+    async def arecord_human_calibration(
+        self,
+        audit_id: str,
+        human_scores: dict[str, float],
+        reviewer_notes: str = "",
+        *,
+        actor_id: str = "system",
+    ) -> CalibrationAuditItem:
+        return await asyncio.to_thread(
+            self.record_human_calibration,
+            audit_id,
+            human_scores,
+            reviewer_notes,
+            actor_id=actor_id,
+        )
+
+    async def acreate_approval(self, record: HITLApprovalRecord) -> str:
+        return await asyncio.to_thread(self.create_approval, record)
+
+    async def aget_approval(self, approval_id: str) -> HITLApprovalRecord | None:
+        return await asyncio.to_thread(self.get_approval, approval_id)
+
+    async def alist_approvals(
+        self, *, status: str | None = None
+    ) -> list[HITLApprovalRecord]:
+        return await asyncio.to_thread(self.list_approvals, status=status)
+
+    async def adecide_approval(
+        self,
+        approval_id: str,
+        *,
+        approver_id: str,
+        decision: Literal["approved", "rejected"],
+        notes: str = "",
+    ) -> HITLApprovalRecord:
+        return await asyncio.to_thread(
+            self.decide_approval,
+            approval_id,
+            approver_id=approver_id,
+            decision=decision,
+            notes=notes,
+        )
+
+    async def amark_approval_executed(
+        self,
+        approval_id: str,
+        *,
+        actor_id: str,
+        result: Any,
+    ) -> HITLApprovalRecord:
+        return await asyncio.to_thread(
+            self.mark_approval_executed,
+            approval_id,
+            actor_id=actor_id,
+            result=result,
+        )
+
+    async def asave_aa_calibration(self, record: AACalibrationRecord) -> str:
+        return await asyncio.to_thread(self.save_aa_calibration, record)
+
+    async def aget_aa_calibration(
+        self,
+        *,
+        agent_id: str,
+        evaluator_digest: str,
+        judge_model: str,
+    ) -> AACalibrationRecord | None:
+        return await asyncio.to_thread(
+            self.get_aa_calibration,
+            agent_id=agent_id,
+            evaluator_digest=evaluator_digest,
+            judge_model=judge_model,
+        )
+
+    async def acompute_judge_human_agreement(self) -> dict[str, dict[str, float]]:
+        return await asyncio.to_thread(self.compute_judge_human_agreement)
+
     async def alog_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
         await asyncio.to_thread(self.log_audit_event, event_type, payload)
+
+    async def averify_audit_chain(self) -> AuditChainVerification:
+        return await asyncio.to_thread(self.verify_audit_chain)
 
 
 class SQLiteTraceStore(TraceStore):
