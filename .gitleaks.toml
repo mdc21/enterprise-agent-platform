@@ -1,0 +1,18 @@
+title = "Enterprise Agent Platform Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow placeholder templates and deterministic test fixtures only"
+paths = [
+  '''^\.env\.example$''',
+  '''^tests/''',
+]
+regexes = [
+  '''your_gemini_api_key_here''',
+  '''your_groq_api_key_here''',
+  '''your_openai_api_key_here''',
+  '''your_anthropic_api_key_here''',
+  '''your_openrouter_api_key_here''',
+]

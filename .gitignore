@@ -10,9 +10,10 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
-# Environment & secrets
+# Environment & secrets (never commit live keys; keep .env.example only)
 .env
-.env.local
+.env.*
+!.env.example
 
 # Local vector stores & runtime artifacts
 agents/rag_km_agent/.chroma_db/
@@ -22,5 +23,6 @@ agents/rag_km_agent/.chroma_db/
 
 # IDE / OS
 .DS_Store
+**/.DS_Store
 .vscode/
 .idea/

@@ -6,8 +6,10 @@ A reusable, domain-agnostic evaluation and self-improvement platform for enterpr
 
 - [docs/FUNCTIONAL_SPEC.md](docs/FUNCTIONAL_SPEC.md) — Business-oriented Functional Specification & governance safeguards
 - [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md) — As-built Technical Architecture, strict implemented vs. planned matrix, versions & dependencies
-- [docs/IMPLEMENTATION_SUMMARY.md](docs/IMPLEMENTATION_SUMMARY.md) — Implemented functionality, real-time / post-event / offline capabilities proof & Phase 4 roadmap
+- [docs/IMPLEMENTATION_SUMMARY.md](docs/IMPLEMENTATION_SUMMARY.md) — Implemented functionality, verified capabilities & known hardening gaps
 - [docs/AGENT_ONBOARDING_GUIDE.md](docs/AGENT_ONBOARDING_GUIDE.md) — Step-by-step guide for external teams (native Python `asyncio`, LangGraph, PydanticAI, custom services) to integrate with `eval_framework`
+- [docs/PHASE3_5_HARDENING.md](docs/PHASE3_5_HARDENING.md) — Phase 3.5 architectural & security hardening waves (6 design corrections)
+- [docs/PHASE4_ROADMAP.md](docs/PHASE4_ROADMAP.md) — Phase 4 roadmap (FinOps cost control, LangGraph/REST connectors, Day-2 Ops, On-Prem stack)
 
 ## Repository Layout
 

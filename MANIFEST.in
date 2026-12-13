@@ -1,0 +1,8 @@
+# Exclude local secrets, OS artifacts, and runtime stores from Python sdist/wheel archives
+global-exclude .env .env.* .DS_Store *.sqlite3 *.db *.pyc __pycache__
+prune .venv
+prune .eval_store
+prune .pytest_cache
+prune .ruff_cache
+prune agents/rag_km_agent/.chroma_db
+include .env.example

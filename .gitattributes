@@ -1,0 +1,12 @@
+# Exclude local secrets, OS metadata, build artifacts, and runtime stores from git archive distributables
+.env export-ignore
+.env.* export-ignore
+!.env.example -export-ignore
+.DS_Store export-ignore
+**/.DS_Store export-ignore
+*.egg-info export-ignore
+.venv export-ignore
+.eval_store export-ignore
+agents/rag_km_agent/.chroma_db export-ignore
+.pytest_cache export-ignore
+.ruff_cache export-ignore

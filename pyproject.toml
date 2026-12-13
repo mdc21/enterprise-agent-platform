@@ -55,6 +55,9 @@ testpaths = ["tests"]
 pythonpath = [".", "packages"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "security_debt: Phase 3.5 Wave 0 red tests documenting known security/fail-open defects until Wave 1 fixes them.",
+]
 
 [tool.ruff]
 line-length = 100

@@ -33,9 +33,9 @@
 
 Teams do **not** need to adopt every feature on Day 1. Adopt in four incremental levels:
 
-1. **Level 1 — Shadow Post-Event Auditing (Zero Latency Impact):**
+1. **Level 1 — Shadow Post-Event Auditing (Non-Blocking for Caller):**
    - Emit an `ExecutionBundle` after your existing agent replies and call `gate.run_async_post_grading(bundle, agent_bundle)`.
-   - *Immediate benefit:* 100% automated cross-model grading, PII-redacted audit ledger, Regression Candidate capture (`reward < 0.70`), 10% Human Calibration sampling, and Trace Viewer UI (`interface/`) with **zero change** to user-facing latency.
+   - *Immediate benefit:* 100% automated cross-model grading, PII-redacted audit ledger, Regression Candidate capture (`reward < 0.70`), configurable Human Calibration sampling, and Trace Viewer UI (`interface/`) without blocking the caller response (runs on in-process `asyncio` tasks today; move to out-of-process Redis/Celery workers in Phase 4 to isolate process CPU).
 2. **Level 2 — Real-Time Safety & Quality Gates (Production Protection):**
    - Route mutating/high-risk tool calls through `gate.check_pre_action(bundle, tool_call, agent_bundle)` (Hook 1 HITL & RBAC enforcement).
    - Route user-facing replies through `gate.execute_with_gates(...)` (Hook 2 blocking checks + self-correction retry + safe fallback).
@@ -175,5 +175,5 @@ Once those 4 pieces are in place, your agent immediately works with:
 
 1. **Cross-Model Judge Isolation:** Any `fast_llm` or `cross_model_llm` verifier must use a different model family from `generator_model` in `manifest.yaml` (enforced automatically by `VerifierEngine`).
 2. **Precision/Recall Verifier Pairing:** Pair every safety/precision check with a completeness/utility check so the Fixer cannot game rewards by making the agent over-refuse.
-3. **RBAC Role Propagation:** Populate `ExecutionBundle.user_context.roles` from your authenticated caller identity (never hardcode admin roles) so retrieval filters and Hook 1 Pre-Action gates enforce least-privilege access.
+3. **Verified RBAC Role Propagation:** Populate `ExecutionBundle.user_context.roles` exclusively from a cryptographically verified auth token (never trust raw JSON body roles or bare headers; enforced in the platform gateway in Phase 3.5 Wave 1).
 4. **Strict 70/30 Dataset Split:** Keep `val.jsonl` strictly hidden from the Fixer and calibrate judge accuracy periodically via `TraceStore.list_calibration_items()` against a 1-page domain rubric.

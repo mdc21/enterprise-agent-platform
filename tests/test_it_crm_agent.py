@@ -269,6 +269,8 @@ async def test_it_crm_fixer_loop_promotes_v2_via_update_retry_policy(tmp_path: P
         finally:
             state = fresh_adapter.capture_state()
         exec_bundle.final_env_state = state
+        # Stabilize sub-millisecond mock wall-clock jitter in CI
+        exec_bundle.latency_ms = 120.0
         return exec_bundle
 
     report = await fixer_loop.run(

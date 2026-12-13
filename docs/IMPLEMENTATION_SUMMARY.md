@@ -33,7 +33,7 @@ The platform demonstrates that probabilistic AI agents can be governed **before*
 
 ### B. Reviewing Agent Decisions & Outputs **Post-Event in Production** (Asynchronous / Non-Blocking)
 
-The platform demonstrates continuous, zero-latency-impact observability and governance after delivery:
+The platform demonstrates out-of-band observability and governance after delivery (scheduled as non-blocking in-process `asyncio` background tasks—not blocking the user's response, though sharing process CPU/event-loop resources until moved to out-of-process workers in Phase 4):
 
 1. **Out-of-Band Deep Evaluation with Cross-Model Isolation:**
    - Immediately after delivery, Stage 2 runs heavier cross-model judges (`recency_conflict`, `abstention_completeness`, `action_completeness`) and deterministic efficiency/state checks (`retrieval_efficiency`, `state_mutation_accuracy`) in the background without blocking the user.
@@ -57,8 +57,9 @@ The platform demonstrates an end-to-end, auditable, anti-overfitting loop for tu
    - The Fixer **cannot write arbitrary code**; it may only call schema-validated Core Tools (`edit_prompt_section` with strict token cap, `add_few_shot_example`, `update_tool_description`) or Domain Plugin Tools (`update_retrieval_config`, `update_retry_policy`), with automatic rejection of out-of-bounds or no-op patches.
 4. **Automated Promotion Gate & Full Git Auditability:**
    - Candidate `vN+1` is promoted **only if** Validation mean reward improves by `>= +0.03`, **zero** blocking verifiers drop below floor thresholds, and mean latency/cost stay within `+15%`.
-   - **Proven safety against weak patches:** In live run `d0025944`, when an 8B local Fixer proposed an insufficient patch (`+0.0094` gain, failing to disable `include_deprecated`), the Promotion Gate **rejected `v2`** and documented the exact root cause, failing `trace_id`s, and unified diff in `audit_report.md`.
-   - **Proven end-to-end promotion across two domains:** Verified via automated e2e tests promoting `v1 -> v2` for **both** `rag_km_agent` (`update_retrieval_config` + `edit_prompt_section`, `+0.219` val gain) and `it_crm_agent` (`update_retry_policy(max_retries=3)` surviving transient HTTP 503s).
+   - **Observed live safety against weak patches:** In live run `d0025944`, when an 8B local Fixer proposed an insufficient patch (`+0.0094` gain, failing to disable `include_deprecated`), the Promotion Gate **rejected `v2`** and documented the exact root cause, failing `trace_id`s, and unified diff in `audit_report.md`.
+   - **Verified end-to-end promotion mechanics (mock-LLM tests):** Deterministic mock-LLM end-to-end tests verify the full 6-step pipeline and Promotion Gate promoting `v1 -> v2` for **both** `rag_km_agent` (`update_retrieval_config` + `edit_prompt_section`, `+0.219` val gain) and `it_crm_agent` (`update_retry_policy(max_retries=3)` surviving transient HTTP 503s). Live-LLM promotion success depends on Fixer model capability and real dataset failure modes.
+   - **Known Phase 3.5 Hardening Items:** See [PHASE3_5_HARDENING.md](PHASE3_5_HARDENING.md) for the six architectural fixes (verified token identity, protected vs. tunable bundle split, fail-closed verifier default, immutable versions vs. candidates, side-effect-safe retries, and 3-state promotion verdicts) scheduled ahead of Phase 4.
 
 ### D. Proven Cross-Agent Reusability
 
