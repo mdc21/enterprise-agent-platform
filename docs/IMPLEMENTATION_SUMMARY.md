@@ -1,0 +1,88 @@
+# Implementation Summary & Capabilities Proof (Phases 1–3)
+
+> **Purpose:** Executive and engineering review of what has been built in `enterprise-agent-platform`, what it proves about governing probabilistic AI agents in **Real-Time Production**, **Post-Event Production**, and **Non-Production Continuous Improvement**, and what remains for Phase 4.
+
+---
+
+## 1. What Has Been Implemented So Far
+
+| Area | Implemented Capabilities | Primary Files |
+|---|---|---|
+| **Reusable Eval Core** (`packages/eval_framework/`) | Zero domain-specific code. Canonical `AgentBundle` (`/versions/vN/`) loader/saver, `ExecutionBundle` trace schema, `PIIRedactor`, `SQLiteTraceStore` + append-only `audit_trail.jsonl`, `LLMGateway` with enforced Cross-Model Isolation, async `VerifierEngine` (activation conditions, timeout fail-safe, weighted reward math), `OnlineGateMiddleware` (Hook 1 Pre-Action, Hook 2 Pre-Delivery, Stage 2 Async Grading + Regression Harvester), schema-validated Core Fixer Tools, $N=3$ `VarianceBenchmarkRunner`, Six-Step `FixerOptimizationLoop`, Promotion Gate, and unified diff + `audit_report.md` generator. | `packages/eval_framework/*.py`, `adapters/base.py` |
+| **Reference Impl #1: Enterprise RAG KM Agent** (`agents/rag_km_agent/`) | Hybrid retrieval (ChromaDB cosine + `BM25Okapi` + weighted RRF + exponential recency boost + RBAC access-level & deprecated-doc filtering + reranking), Gemini generator & embeddings (`gemini-3.5-flash-lite`, `gemini-embedding-001` + offline `local_hash`), `RAGSnapshotAdapter`, 5 RAG verifiers (`citation_validity`, `source_grounding`, `recency_conflict`, `abstention_completeness`, `retrieval_efficiency`), `update_retrieval_config` fixer plugin, 21 enterprise policy docs (3 active/deprecated pairs + 2 RBAC `restricted` docs), 70/30 Golden Seed datasets (21 train / 9 val), 1-page Human Calibration Rubric, and `rag-km` CLI (`ingest`, `query --gated`, `eval-retrieval`, `benchmark`, `fix`, `regressions`). | `agents/rag_km_agent/*` |
+| **Reference Impl #2: IT/CRM Ticketing & Refund Agent** (`agents/it_crm_agent/`) | Stateful action-taking agent (`Async/Batch` profile) proving `eval_framework` reuse with **zero modifications** to `packages/eval_framework/`. Includes `ITCRMMockAPIAdapter` (simulated REST API with HTTP 503 retryable failure injection & state export), Hook 1 Pre-Action HITL enforcement for refunds `> $500` and RBAC-restricted MFA resets, 3 domain verifiers (`tool_policy_safety`, `state_mutation_accuracy`, `action_completeness`), `update_retry_policy` fixer plugin, and 70/30 datasets (7 train / 3 val). | `agents/it_crm_agent/*` |
+| **API Gateway & Trace Viewer** (`interface/`) | FastAPI gateway (`interface/api.py`) serving online gated endpoints for both agents (`POST /api/chat/rag`, `POST /api/agents/it-crm/run`) with RBAC header propagation, trace/evaluation inspection (`GET /api/traces`, `/api/traces/{id}`), Regression Queue + promotion (`/api/regressions`), Human Calibration review + MAE agreement (`/api/calibration`), audit event feed (`/api/audit-events`), and a self-contained browser Trace Viewer (`GET /`). | `interface/api.py`, `interface/static/index.html` |
+| **Automated Verification** (`tests/`) | **29 automated tests** covering unit, integration, API, online gates, PII redaction, timeout fail-safes, cross-model isolation, and full end-to-end $N=3$ Fixer Loops for **both** RAG and IT/CRM agents. Zero lint warnings (`ruff`). | `tests/test_*.py` |
+
+---
+
+## 2. What This Proves & Demonstrates
+
+### A. Reviewing Agent Decisions & Outputs in **Real-Time Production** (Synchronous / Blocking)
+
+The platform demonstrates that probabilistic AI agents can be governed **before** an unsafe action mutates an enterprise system or an ungrounded claim reaches a user:
+
+1. **Preventing Unauthorized or Over-Limit Actions Before Execution (Hook 1 — Pre-Action Gate):**
+   - Read-only turns (`search_knowledge_base`, `lookup_ticket`) bypass Pre-Action overhead automatically.
+   - Mutating / high-risk actions (`issue_refund`, `reset_mfa_token`, `update_ticket_status`) are intercepted *before* calling the downstream API.
+   - **Proven behavior:** In `it_crm_agent`, a `$250` refund by `support_tier2` executes and updates CRM state; a `$1,200` refund (exceeding the `$500` `policy_limits` cap) or an MFA reset attempted by `support_tier1` (violating `it_admin` RBAC) is **halted prior to execution**, leaves mock CRM state completely untouched (`refunds == 0`, `mfa_resets == 0`), escalates to **HITL**, and logs the event to the Regression Queue. Missing non-critical parameters return structured `self_correct` feedback instead of blindly failing.
+2. **Enforcing Grounding & Citation Compliance Before User Delivery (Hook 2 — Pre-Delivery Gate):**
+   - Runs deterministic (`citation_validity`) and fast cross-model LLM (`source_grounding`) checks in parallel inside the `800ms` Interactive latency budget.
+   - **Proven self-correction:** If an initial draft omits required `[DOC_ID]` citations or fails grounding, the gate injects the verifier's exact explanation back into the agent for up to `max_revision_retries` (`1` for Interactive, `3` for Async/Batch) and delivers the corrected answer if the retry passes.
+   - **Proven fail-safe resilience:** If retries still fail, the user receives a deterministic safe fallback instead of a hallucination. If a blocking LLM judge exceeds `800ms` (observed live with local Ollama at `802.4ms`), the request **does not crash or hang**—the engine logs a `verifier_timeout` alert to `audit_trail.jsonl` and safely falls back to deterministic verifiers.
+
+### B. Reviewing Agent Decisions & Outputs **Post-Event in Production** (Asynchronous / Non-Blocking)
+
+The platform demonstrates continuous, zero-latency-impact observability and governance after delivery:
+
+1. **Out-of-Band Deep Evaluation with Cross-Model Isolation:**
+   - Immediately after delivery, Stage 2 runs heavier cross-model judges (`recency_conflict`, `abstention_completeness`, `action_completeness`) and deterministic efficiency/state checks (`retrieval_efficiency`, `state_mutation_accuracy`) in the background without blocking the user.
+   - `VerifierEngine` enforces **Cross-Model Isolation** in code—refusing to run an LLM judge from the same model family as the generator (`google_gemini` generator vs. `openai_gpt` Groq / `meta_llama` Ollama judges).
+2. **Token-Aware Conditional Activation & Anti-Gaming Pairing:**
+   - Verifiers only execute when relevant (`recency_conflict` skips when retrieved chunks come from a single active policy date, saving judge tokens and excluding skipped verifiers from $\sum W_i$).
+   - **Proven Precision/Recall balance:** On live validation task `val_002`, when `local_hash` retrieval missed the meal/alcohol section of `FIN-TRAVEL-2026-v3`, the generator properly abstained from guessing (`source_grounding = 1.0`), while `abstention_completeness` simultaneously flagged the missing half (`0.50`)—proving the system prevents both hallucination and reward hacking via over-refusal.
+3. **Compliance, Auditability & Online-to-Offline Bridge:**
+   - `PIIRedactor` scrubs employee emails, SSNs, phones, card numbers, and contextual salaries *before* writing to SQLite or `audit_trail.jsonl`, preserving policy figures (`$750`, `$400/night`).
+   - Any trace scoring `< 0.70` or triggering a fallback/HITL escalation is automatically captured (redacted) into the **Regression Candidate Queue** and can be promoted into offline benchmark datasets via one API call.
+   - **10% Human Calibration sampling** queues production verdicts for domain-expert scoring against `calibration_rubric.md`, computing per-verifier judge-to-human MAE and within-`0.25` agreement rates.
+
+### C. Running the **Non-Production Continuous Improvement Loop** (Offline Self-Healing)
+
+The platform demonstrates an end-to-end, auditable, anti-overfitting loop for turning failures into validated `vN+1` upgrades:
+
+1. **Deterministic Isolation (`EnvironmentAdapter`):** Offline trials run against frozen snapshots (`RAGSnapshotAdapter` with SHA-256 corpus fingerprint) or deterministic mock APIs (`ITCRMMockAPIAdapter`), ensuring score changes reflect actual agent improvements—not live data drift.
+2. **Variance-Aware Benchmarking ($N=3$):** Running 3 trials per task at production temperature exposes non-determinism that single-shot evaluations hide (proven live on `val_002`, where Trial 0 scored `0.75` and Trials 1–2 scored `0.879`, revealing `min_reward = 0.75` and `variance = 0.0037`).
+3. **Strict Train/Validation Separation & Restricted Patching:**
+   - The Fixer Agent sees **only** Train failure clusters (`train.jsonl`, 70%) with exact failing `trace_id`s and verifier explanations—never the hidden Validation suite (`val.jsonl`, 30%).
+   - The Fixer **cannot write arbitrary code**; it may only call schema-validated Core Tools (`edit_prompt_section` with strict token cap, `add_few_shot_example`, `update_tool_description`) or Domain Plugin Tools (`update_retrieval_config`, `update_retry_policy`), with automatic rejection of out-of-bounds or no-op patches.
+4. **Automated Promotion Gate & Full Git Auditability:**
+   - Candidate `vN+1` is promoted **only if** Validation mean reward improves by `>= +0.03`, **zero** blocking verifiers drop below floor thresholds, and mean latency/cost stay within `+15%`.
+   - **Proven safety against weak patches:** In live run `d0025944`, when an 8B local Fixer proposed an insufficient patch (`+0.0094` gain, failing to disable `include_deprecated`), the Promotion Gate **rejected `v2`** and documented the exact root cause, failing `trace_id`s, and unified diff in `audit_report.md`.
+   - **Proven end-to-end promotion across two domains:** Verified via automated e2e tests promoting `v1 -> v2` for **both** `rag_km_agent` (`update_retrieval_config` + `edit_prompt_section`, `+0.219` val gain) and `it_crm_agent` (`update_retry_policy(max_retries=3)` surviving transient HTTP 503s).
+
+### D. Proven Cross-Agent Reusability
+
+Onboarding Reference Implementation #2 (`agents/it_crm_agent/`) with a different Execution Profile (`async_batch`), different Environment Adapter (`ITCRMMockAPIAdapter`), Hook 1 HITL gating, state-mutation verification, and a different Fixer plugin (`update_retry_policy`) required **zero lines of change inside `packages/eval_framework/`**.
+
+---
+
+## 3. Verified Quality & Test Summary
+
+| Check | Command | Result |
+|---|---|---|
+| **Automated Test Suite** | `.venv/bin/pytest -v` | **29/29 passed** (`test_eval_framework_core`, `test_online_gate`, `test_fixer_loop_e2e`, `test_ingest`, `test_hybrid_rag`, `test_generator`, `test_it_crm_agent`, `test_interface_api`) |
+| **Static Linting & Imports** | `.venv/bin/ruff check packages agents interface tests` | **All checks passed (0 errors)** |
+| **Framework Isolation Check** | `grep` for RAG/CRM coupling in `packages/eval_framework/` | **0 domain-specific references** |
+| **RAG Retrieval Smoke Eval** | `rag-km --backend local_hash eval-retrieval --dataset train/val` | **21/21 (100%) Train**, **9/9 (100%) Validation**, 0 deprecated/RBAC leaks |
+
+---
+
+## 4. Remaining Scope for Next Phase (Phase 4 Candidates)
+
+Everything in the Functional & Technical Specs is implemented in local-first production-structured form. The remaining enterprise hardening steps are:
+
+1. **Optional LangGraph Orchestration Adapter:** Pluggable LangGraph graph/node wrapper alongside the default native Python `asyncio` + Pydantic v2 runtime (so teams can pick either runtime while `packages/eval_framework/` remains dependency-free).
+2. **CI/CD Promotion Gate Workflow:** `.github/workflows/eval_gate.yml` running lint, tests, and validation promotion checks on PRs / `fixer/*` branches with `audit_report.md` PR summaries.
+3. **Production Infrastructure Adapters (Docker Compose):** `PostgresTraceStore(TraceStore)` (`pgvector` + JSONB), Redis + Celery/ARQ durable async workers, and OpenTelemetry / Langfuse trace export.
+4. **Control Plane UI Upgrades (`interface/`):** Dedicated Human Calibration scoring panel (with live MAE metrics) and side-by-side `vN` vs. `vN+1` Fixer Audit/Diff viewer, plus `it-crm` CLI parity.
+5. **3rd Environment Adapter Archetype:** `EphemeralSandboxAdapter` (Docker / ephemeral database reset per trial) for a Code or Finance agent.

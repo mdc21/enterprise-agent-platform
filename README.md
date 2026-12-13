@@ -1,6 +1,13 @@
 # Enterprise Self-Healing Agentic Platform
 
-A reusable, domain-agnostic evaluation and self-improvement platform for enterprise AI agents across **Production (Online)** and **Non-Production (Offline)** environments, with the **Enterprise RAG Knowledge Management Agent** as Reference Implementation #1.
+A reusable, domain-agnostic evaluation and self-improvement platform for enterprise AI agents across **Production (Online)** and **Non-Production (Offline)** environments, with **Enterprise RAG Knowledge Management (`rag_km_agent`)** as Reference Implementation #1 and **IT/CRM Ticketing & Refunds (`it_crm_agent`)** as Reference Implementation #2.
+
+## Documentation & Specifications
+
+- [docs/FUNCTIONAL_SPEC.md](docs/FUNCTIONAL_SPEC.md) — Business-oriented Functional Specification & governance safeguards
+- [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md) — As-built Technical Architecture, strict implemented vs. planned matrix, versions & dependencies
+- [docs/IMPLEMENTATION_SUMMARY.md](docs/IMPLEMENTATION_SUMMARY.md) — Implemented functionality, real-time / post-event / offline capabilities proof & Phase 4 roadmap
+- [docs/AGENT_ONBOARDING_GUIDE.md](docs/AGENT_ONBOARDING_GUIDE.md) — Step-by-step guide for external teams (native Python `asyncio`, LangGraph, PydanticAI, custom services) to integrate with `eval_framework`
 
 ## Repository Layout
 
