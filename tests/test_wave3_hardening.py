@@ -601,3 +601,102 @@ def test_aa_false_promotion_rate_near_zero():
             promotions += 1
 
     assert promotions / total_runs <= 0.05
+
+
+# ---------------------------------------------------------------------------
+# Post-Wave 3 Regression Guards (Legacy Store Migration + Hardened UI)
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_pre_wave3_sqlite_store_migrates_cleanly_to_hash_chain_and_revisions(tmp_path: Path):
+    """Regression guard: pre-Wave-3 eval_platform.db upgrades cleanly with zero data loss."""
+    store_dir = tmp_path / "legacy_store"
+    store_dir.mkdir()
+    db_path = store_dir / "eval_platform.db"
+    legacy_jsonl = store_dir / "audit_trail.jsonl"
+
+    eb_legacy = ExecutionBundle(
+        agent_id="rag_km_agent",
+        agent_version="v1",
+        environment="production",
+        task_input="Legacy question",
+        output="Legacy answer [HR-REMOTE-2026-v3].",
+    )
+
+    # Seed genuine pre-Wave-3 schema (legacy `traces` + `audit_events` without seq/prev_hash/hash)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE traces (
+                trace_id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                agent_version TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                task_id TEXT,
+                latency_ms REAL NOT NULL,
+                cost_usd REAL NOT NULL,
+                fallback_triggered INTEGER NOT NULL,
+                hitl_escalated INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO traces VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eb_legacy.trace_id,
+                eb_legacy.timestamp,
+                eb_legacy.agent_id,
+                eb_legacy.agent_version,
+                eb_legacy.environment,
+                None,
+                120.0,
+                0.001,
+                0,
+                0,
+                eb_legacy.model_dump_json(),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO audit_events (timestamp, event_type, payload_json) VALUES (?, ?, ?)",
+            ("2026-12-12T00:00:00+00:00", "trace_saved", json.dumps({"trace_id": eb_legacy.trace_id})),
+        )
+    legacy_jsonl.write_text('{"event_type": "trace_saved", "payload": {}}\n', encoding="utf-8")
+
+    # Opening SQLiteTraceStore auto-migrates legacy tables & archives old JSONL
+    store = SQLiteTraceStore(store_dir)
+    assert (store_dir / "audit_trail.legacy_v0.jsonl").exists()
+
+    # Legacy trace preserved as revision 1; saving again creates revision 2
+    reloaded = store.get_trace(eb_legacy.trace_id)
+    assert reloaded is not None and reloaded.output == eb_legacy.output
+    store.save_trace(eb_legacy.model_copy(update={"output": "Updated post-migration"}))
+    assert len(store.get_trace_revisions(eb_legacy.trace_id)) == 2
+
+    # Hash chain verifies cleanly across migrated + newly logged events!
+    ver = store.verify_audit_chain()
+    assert ver.valid is True
+    assert ver.db_events >= 2
+    assert ver.db_events == ver.jsonl_events
+
+
+def test_browser_ui_html_aligned_with_wave1_to_wave3_hardening():
+    """Regression guard: Trace Viewer HTML uses Bearer JWT auth, no role spoofing, HITL & reviewed promote."""
+    html = Path("interface/static/index.html").read_text(encoding="utf-8")
+    assert "X-User-Roles" not in html
+    assert "roles: [" not in html
+    assert "Authorization" in html and "Bearer " in html
+    assert "/api/approvals" in html
+    assert "/decide" in html
+    assert "/review" in html
+    assert "/promote" in html
+

@@ -62,6 +62,17 @@
       font-size: 0.85rem;
       color: var(--muted);
     }
+    .auth-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .auth-bar input {
+      min-width: 240px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
     main {
       max-width: 1280px;
       margin: 0 auto;
@@ -69,9 +80,24 @@
       display: grid;
       gap: 1.25rem;
     }
+    .status-banner {
+      padding: 0.7rem 1rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-size: 0.88rem;
+    }
+    .status-banner.err {
+      border-color: var(--err);
+      color: var(--err);
+    }
+    .status-banner.ok {
+      border-color: var(--ok);
+      color: var(--ok);
+    }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
       gap: 0.9rem;
     }
     .card {
@@ -109,8 +135,8 @@
       border: 1px solid var(--border);
       background: var(--surface-alt);
       color: var(--text);
-      padding: 0.45rem 0.85rem;
-      font-size: 0.88rem;
+      padding: 0.42rem 0.8rem;
+      font-size: 0.86rem;
     }
     button.primary {
       background: var(--accent);
@@ -118,13 +144,21 @@
       color: #ffffff;
       font-weight: 600;
     }
+    button.danger {
+      border-color: var(--err);
+      color: var(--err);
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     button:focus-visible, input:focus-visible, select:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
     form.playground {
       display: grid;
-      grid-template-columns: 160px 150px 1fr auto;
+      grid-template-columns: 180px 1fr auto;
       gap: 0.65rem;
       align-items: center;
     }
@@ -139,9 +173,7 @@
       background: var(--bg);
       color: var(--text);
     }
-    .table-wrap {
-      overflow-x: auto;
-    }
+    .table-wrap { overflow-x: auto; }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -174,6 +206,7 @@
     .badge.err { background: color-mix(in srgb, var(--err) 18%, transparent); color: var(--err); }
     .mono { font-family: var(--mono); font-size: 0.82rem; }
     .muted { color: var(--muted); }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
     pre {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -194,9 +227,7 @@
       border-radius: var(--radius);
       padding: 1.25rem;
     }
-    dialog::backdrop {
-      background: rgba(0, 0, 0, 0.55);
-    }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
     .live-output { margin-top: 0.85rem; }
   </style>
 </head>
@@ -204,37 +235,62 @@
   <header>
     <div>
       <h1>Enterprise Self-Healing Agentic Platform</h1>
-      <div class="subtitle">Online Quality Gates • Auditable Trace &amp; Verifier Explorer • Regression &amp; Calibration Queues</div>
+      <div class="subtitle">Verified JWT Auth • Online Quality Gates • HITL Approvals • Reviewed Regressions &amp; Trace Explorer</div>
     </div>
-    <button type="button" id="refreshBtn">Refresh All</button>
+    <div class="auth-bar">
+      <input id="tokenInput" type="password" autocomplete="off" aria-label="Bearer JWT Token" placeholder="Paste verified Bearer JWT token..." />
+      <button type="button" id="saveTokenBtn">Set Token</button>
+      <span id="principalBadge" class="badge warn">unauthenticated</span>
+      <button type="button" id="refreshBtn">Refresh All</button>
+    </div>
   </header>
 
   <main>
+    <div id="statusBanner" class="status-banner" hidden role="status" aria-live="polite"></div>
+
     <section class="kpi-grid" aria-label="Platform Health Metrics">
       <div class="card"><div class="kpi-label">Registered Agents</div><div class="kpi-value" id="kpiAgents">-</div></div>
       <div class="card"><div class="kpi-label">Persisted Traces</div><div class="kpi-value" id="kpiTraces">-</div></div>
+      <div class="card"><div class="kpi-label">Pending HITL Approvals</div><div class="kpi-value" id="kpiApprovals">-</div></div>
       <div class="card"><div class="kpi-label">Pending Regressions</div><div class="kpi-value" id="kpiRegressions">-</div></div>
       <div class="card"><div class="kpi-label">Pending Calibrations</div><div class="kpi-value" id="kpiCalibrations">-</div></div>
     </section>
 
     <section class="card" aria-labelledby="playgroundTitle">
-      <div class="section-head"><h2 id="playgroundTitle">Online Gated Gateway Playground</h2></div>
+      <div class="section-head">
+        <h2 id="playgroundTitle">Online Gated Gateway Playground</h2>
+        <span class="muted mono">Identity &amp; RBAC roles come strictly from your verified JWT token</span>
+      </div>
       <form class="playground" id="queryForm">
         <select id="agentSelect" aria-label="Target Agent">
           <option value="rag">rag_km_agent (RAG)</option>
           <option value="it_crm">it_crm_agent (IT/CRM)</option>
         </select>
-        <select id="roleSelect" aria-label="Caller RBAC Role">
-          <option value="internal">role: internal</option>
-          <option value="restricted">role: restricted</option>
-          <option value="support_tier1">role: support_tier1</option>
-          <option value="support_tier2">role: support_tier2</option>
-          <option value="it_admin">role: it_admin</option>
-        </select>
         <input id="queryInput" type="text" required placeholder="Ask an enterprise policy question or request an IT/CRM action..." />
         <button class="primary" type="submit" id="runBtn">Run Gated</button>
       </form>
       <div id="liveResult" class="live-output" hidden></div>
+    </section>
+
+    <section class="card" aria-labelledby="approvalsTitle">
+      <div class="section-head">
+        <h2 id="approvalsTitle">HITL Approvals Queue (Four-Eyes Control)</h2>
+        <span class="muted mono">Requires approver or admin role (requester cannot self-approve)</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Approval</th>
+              <th scope="col">Requester</th>
+              <th scope="col">Tool &amp; Args</th>
+              <th scope="col">Reason Code</th>
+              <th scope="col">Decision</th>
+            </tr>
+          </thead>
+          <tbody id="approvalsBody"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="tracesTitle">
@@ -263,7 +319,8 @@
 
     <section class="card" aria-labelledby="regressionsTitle">
       <div class="section-head">
-        <h2 id="regressionsTitle">Regression Candidate Queue (Online-to-Offline Bridge)</h2>
+        <h2 id="regressionsTitle">Regression Candidate Queue (Reviewed Online-to-Offline Bridge)</h2>
+        <span class="muted mono">Requires reviewer or admin role; review before promote</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -272,7 +329,7 @@
               <th scope="col">Candidate</th>
               <th scope="col">Agent</th>
               <th scope="col">Reward</th>
-              <th scope="col">Trigger Reason</th>
+              <th scope="col">Review Status</th>
               <th scope="col">Query</th>
               <th scope="col">Action</th>
             </tr>
@@ -293,6 +350,7 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
+    const TOKEN_KEY = "eval_platform_bearer_jwt";
 
     function el(tag, attrs = {}, text = "") {
       const node = document.createElement(tag);
@@ -304,6 +362,54 @@
       return node;
     }
 
+    function showBanner(message, kind = "") {
+      const banner = $("statusBanner");
+      if (!message) {
+        banner.hidden = true;
+        return;
+      }
+      banner.hidden = false;
+      banner.className = kind ? `status-banner ${kind}` : "status-banner";
+      banner.textContent = message;
+    }
+
+    function getToken() {
+      return (sessionStorage.getItem(TOKEN_KEY) || "").trim();
+    }
+
+    function updatePrincipalBadge() {
+      const tok = getToken();
+      const badge = $("principalBadge");
+      if (!tok) {
+        badge.className = "badge warn";
+        badge.textContent = "unauthenticated";
+        return;
+      }
+      try {
+        const parts = tok.split(".");
+        const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+        const roles = Array.isArray(payload.roles) ? payload.roles.join(",") : "";
+        badge.className = "badge ok";
+        badge.textContent = `${payload.sub || "user"}${roles ? ` [${roles}]` : ""}`;
+      } catch {
+        badge.className = "badge err";
+        badge.textContent = "invalid jwt";
+      }
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      const tok = getToken();
+      if (tok) headers.set("Authorization", `Bearer ${tok}`);
+      const resp = await fetch(url, { ...options, headers });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const detail = data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : resp.statusText;
+        throw new Error(`HTTP ${resp.status}: ${detail}`);
+      }
+      return data;
+    }
+
     function rewardBadge(score) {
       if (score === null || score === undefined) return el("span", { class: "badge" }, "n/a");
       const cls = score >= 0.85 ? "ok" : (score >= 0.70 ? "warn" : "err");
@@ -311,108 +417,259 @@
     }
 
     async function loadDashboard() {
-      const [healthRes, agentsRes, tracesRes, regRes] = await Promise.all([
-        fetch("/api/health").then((r) => r.json()),
-        fetch("/api/agents").then((r) => r.json()),
-        fetch("/api/traces?limit=30").then((r) => r.json()),
-        fetch("/api/regressions").then((r) => r.json()),
+      showBanner("");
+      try {
+        const healthRes = await fetch("/api/health").then((r) => r.json());
+        $("kpiTraces").textContent = String(healthRes.traces_count ?? 0);
+        $("kpiApprovals").textContent = String(healthRes.pending_approvals ?? 0);
+        $("kpiRegressions").textContent = String(healthRes.pending_regressions ?? 0);
+        $("kpiCalibrations").textContent = String(healthRes.pending_calibrations ?? 0);
+      } catch (err) {
+        showBanner(`Health check failed: ${err.message}`, "err");
+      }
+
+      if (!getToken()) {
+        $("kpiAgents").textContent = "-";
+        showBanner("Paste a verified Bearer JWT token in the top bar to view traces, approvals, and regressions.", "");
+        return;
+      }
+
+      const [agentsRes, tracesRes, regRes, appRes] = await Promise.allSettled([
+        apiFetch("/api/agents"),
+        apiFetch("/api/traces?limit=30"),
+        apiFetch("/api/regressions"),
+        apiFetch("/api/approvals?status=pending"),
       ]);
 
-      $("kpiAgents").textContent = String((agentsRes.agents || []).length);
-      $("kpiTraces").textContent = String(healthRes.traces_count ?? 0);
-      $("kpiRegressions").textContent = String(healthRes.pending_regressions ?? 0);
-      $("kpiCalibrations").textContent = String(healthRes.pending_calibrations ?? 0);
-
-      const traces = tracesRes.traces || [];
-      $("traceCountLabel").textContent = `Showing ${traces.length} recent`;
-      const tbody = $("tracesBody");
-      tbody.replaceChildren();
-      if (!traces.length) {
-        const tr = el("tr");
-        tr.appendChild(el("td", { colspan: "8", class: "muted" }, "No traces persisted yet."));
-        tbody.appendChild(tr);
+      if (agentsRes.status === "fulfilled") {
+        $("kpiAgents").textContent = String((agentsRes.value.agents || []).length);
       } else {
-        for (const t of traces) {
+        $("kpiAgents").textContent = "!";
+        showBanner(agentsRes.reason.message, "err");
+      }
+
+      // Render HITL Approvals
+      const abody = $("approvalsBody");
+      abody.replaceChildren();
+      if (appRes.status !== "fulfilled") {
+        const tr = el("tr");
+        tr.appendChild(el("td", { colspan: "5", class: "muted" }, appRes.reason.message));
+        abody.appendChild(tr);
+      } else {
+        const items = appRes.value.approvals || [];
+        if (!items.length) {
           const tr = el("tr");
-          tr.appendChild(el("td", { class: "mono" }, t.trace_id.slice(0, 8)));
-          tr.appendChild(el("td", { class: "mono" }, `${t.agent_id}@${t.agent_version}`));
-          tr.appendChild(el("td", {}, t.environment));
-          const rewardTd = el("td");
-          rewardTd.appendChild(rewardBadge(t.cumulative_reward));
-          tr.appendChild(rewardTd);
-
-          const flagsTd = el("td");
-          if (t.hitl_escalated) flagsTd.appendChild(el("span", { class: "badge err" }, "HITL "));
-          if (t.fallback_triggered) flagsTd.appendChild(el("span", { class: "badge warn" }, "FALLBACK "));
-          if ((t.alerts || []).length) flagsTd.appendChild(el("span", { class: "badge warn" }, `${t.alerts.length} ALERT`));
-          if (!flagsTd.childNodes.length) flagsTd.appendChild(el("span", { class: "muted" }, "clean"));
-          tr.appendChild(flagsTd);
-
-          tr.appendChild(el("td", { class: "mono" }, `${Number(t.latency_ms || 0).toFixed(0)}ms`));
-          tr.appendChild(el("td", {}, (t.task_input || "").slice(0, 72)));
-          const btnTd = el("td");
-          const btn = el("button", { type: "button" }, "Inspect");
-          btn.addEventListener("click", () => inspectTrace(t.trace_id));
-          btnTd.appendChild(btn);
-          tr.appendChild(btnTd);
-          tbody.appendChild(tr);
+          tr.appendChild(el("td", { colspan: "5", class: "muted" }, "No pending HITL approvals."));
+          abody.appendChild(tr);
+        } else {
+          for (const a of items) {
+            const tr = el("tr");
+            tr.appendChild(el("td", { class: "mono" }, a.approval_id.slice(0, 8)));
+            tr.appendChild(el("td", { class: "mono" }, a.requester_id));
+            tr.appendChild(el("td", { class: "mono" }, `${a.tool_name}(${JSON.stringify(a.arguments)})`));
+            const rcTd = el("td");
+            rcTd.appendChild(el("span", { class: "badge err" }, a.reason_code));
+            tr.appendChild(rcTd);
+            const actTd = el("td");
+            const row = el("div", { class: "btn-row" });
+            const approveBtn = el("button", { type: "button", class: "primary" }, "Approve");
+            approveBtn.addEventListener("click", async () => {
+              try {
+                await apiFetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decide`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ decision: "approved", notes: "Approved via Control UI" }),
+                });
+                showBanner(`Approval ${a.approval_id.slice(0, 8)} approved and executed once.`, "ok");
+                loadDashboard();
+              } catch (err) {
+                showBanner(err.message, "err");
+              }
+            });
+            const rejectBtn = el("button", { type: "button", class: "danger" }, "Reject");
+            rejectBtn.addEventListener("click", async () => {
+              try {
+                await apiFetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decide`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ decision: "rejected", notes: "Rejected via Control UI" }),
+                });
+                showBanner(`Approval ${a.approval_id.slice(0, 8)} rejected.`, "ok");
+                loadDashboard();
+              } catch (err) {
+                showBanner(err.message, "err");
+              }
+            });
+            row.appendChild(approveBtn);
+            row.appendChild(rejectBtn);
+            actTd.appendChild(row);
+            tr.appendChild(actTd);
+            abody.appendChild(tr);
+          }
         }
       }
 
-      const cands = regRes.candidates || [];
+      // Render Traces
+      const tbody = $("tracesBody");
+      tbody.replaceChildren();
+      if (tracesRes.status !== "fulfilled") {
+        $("traceCountLabel").textContent = "forbidden / error";
+        const tr = el("tr");
+        tr.appendChild(el("td", { colspan: "8", class: "muted" }, tracesRes.reason.message));
+        tbody.appendChild(tr);
+      } else {
+        const traces = tracesRes.value.traces || [];
+        $("traceCountLabel").textContent = `Showing ${traces.length} recent`;
+        if (!traces.length) {
+          const tr = el("tr");
+          tr.appendChild(el("td", { colspan: "8", class: "muted" }, "No traces persisted yet."));
+          tbody.appendChild(tr);
+        } else {
+          for (const t of traces) {
+            const tr = el("tr");
+            tr.appendChild(el("td", { class: "mono" }, t.trace_id.slice(0, 8)));
+            tr.appendChild(el("td", { class: "mono" }, `${t.agent_id}@${t.agent_version}`));
+            tr.appendChild(el("td", {}, t.environment));
+            const rewardTd = el("td");
+            rewardTd.appendChild(rewardBadge(t.cumulative_reward));
+            tr.appendChild(rewardTd);
+
+            const flagsTd = el("td");
+            if (t.hitl_escalated) flagsTd.appendChild(el("span", { class: "badge err" }, "HITL "));
+            if (t.fallback_triggered) flagsTd.appendChild(el("span", { class: "badge warn" }, "FALLBACK "));
+            if (t.assurance_level && t.assurance_level !== "full") {
+              flagsTd.appendChild(el("span", { class: "badge warn" }, `${t.assurance_level.toUpperCase()} `));
+            }
+            if ((t.alerts || []).length) flagsTd.appendChild(el("span", { class: "badge warn" }, `${t.alerts.length} ALERT`));
+            if (!flagsTd.childNodes.length) flagsTd.appendChild(el("span", { class: "muted" }, "clean"));
+            tr.appendChild(flagsTd);
+
+            tr.appendChild(el("td", { class: "mono" }, `${Number(t.latency_ms || 0).toFixed(0)}ms`));
+            tr.appendChild(el("td", {}, (t.task_input || "").slice(0, 72)));
+            const btnTd = el("td");
+            const btn = el("button", { type: "button" }, "Inspect");
+            btn.addEventListener("click", () => inspectTrace(t.trace_id));
+            btnTd.appendChild(btn);
+            tr.appendChild(btnTd);
+            tbody.appendChild(tr);
+          }
+        }
+      }
+
+      // Render Regressions (Review -> Promote to failures/train/val)
       const rbody = $("regressionsBody");
       rbody.replaceChildren();
-      if (!cands.length) {
+      if (regRes.status !== "fulfilled") {
         const tr = el("tr");
-        tr.appendChild(el("td", { colspan: "6", class: "muted" }, "No regression candidates queued."));
+        tr.appendChild(el("td", { colspan: "6", class: "muted" }, regRes.reason.message));
         rbody.appendChild(tr);
       } else {
-        for (const c of cands) {
+        const cands = regRes.value.candidates || [];
+        if (!cands.length) {
           const tr = el("tr");
-          tr.appendChild(el("td", { class: "mono" }, c.candidate_id.slice(0, 8)));
-          tr.appendChild(el("td", { class: "mono" }, `${c.agent_id}@${c.agent_version}`));
-          const rTd = el("td");
-          rTd.appendChild(rewardBadge(c.cumulative_reward));
-          tr.appendChild(rTd);
-          tr.appendChild(el("td", { class: "mono" }, c.trigger_reason));
-          tr.appendChild(el("td", {}, (c.task_input || "").slice(0, 72)));
-          const actTd = el("td");
-          const pBtn = el("button", { type: "button" }, "Promote to Suite");
-          pBtn.addEventListener("click", async () => {
-            await fetch(`/api/regressions/${encodeURIComponent(c.candidate_id)}/promote`, { method: "POST" });
-            loadDashboard();
-          });
-          actTd.appendChild(pBtn);
-          tr.appendChild(actTd);
+          tr.appendChild(el("td", { colspan: "6", class: "muted" }, "No regression candidates queued."));
           rbody.appendChild(tr);
+        } else {
+          for (const c of cands) {
+            const tr = el("tr");
+            tr.appendChild(el("td", { class: "mono" }, c.candidate_id.slice(0, 8)));
+            tr.appendChild(el("td", { class: "mono" }, `${c.agent_id}@${c.agent_version}`));
+            const rTd = el("td");
+            rTd.appendChild(rewardBadge(c.cumulative_reward));
+            tr.appendChild(rTd);
+
+            const st = c.review_status || "pending_review";
+            const stCls = st === "approved" ? "ok" : (st === "rejected" ? "err" : "warn");
+            const stTd = el("td");
+            stTd.appendChild(el("span", { class: `badge ${stCls}` }, st));
+            tr.appendChild(stTd);
+
+            tr.appendChild(el("td", {}, (c.task_input || "").slice(0, 72)));
+            const actTd = el("td");
+            const row = el("div", { class: "btn-row" });
+
+            if (st !== "approved") {
+              const revBtn = el("button", { type: "button" }, "Approve Review");
+              revBtn.addEventListener("click", async () => {
+                try {
+                  await apiFetch(`/api/regressions/${encodeURIComponent(c.candidate_id)}/review`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ decision: "approved", notes: "Approved in Trace Viewer UI" }),
+                  });
+                  showBanner(`Reviewed & approved regression ${c.candidate_id.slice(0, 8)}.`, "ok");
+                  loadDashboard();
+                } catch (err) {
+                  showBanner(err.message, "err");
+                }
+              });
+              row.appendChild(revBtn);
+            } else {
+              const splitSel = el("select", { "aria-label": "Target split" });
+              for (const sp of ["failures", "train", "val"]) {
+                splitSel.appendChild(el("option", { value: sp }, sp));
+              }
+              const pBtn = el("button", { type: "button", class: "primary" }, "Promote");
+              pBtn.addEventListener("click", async () => {
+                try {
+                  await apiFetch(`/api/regressions/${encodeURIComponent(c.candidate_id)}/promote`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ agent_id: c.agent_id, split: splitSel.value }),
+                  });
+                  showBanner(`Promoted ${c.candidate_id.slice(0, 8)} to ${splitSel.value}.jsonl.`, "ok");
+                  loadDashboard();
+                } catch (err) {
+                  showBanner(err.message, "err");
+                }
+              });
+              row.appendChild(splitSel);
+              row.appendChild(pBtn);
+            }
+            actTd.appendChild(row);
+            tr.appendChild(actTd);
+            rbody.appendChild(tr);
+          }
         }
       }
     }
 
     async function inspectTrace(traceId) {
-      const data = await fetch(`/api/traces/${encodeURIComponent(traceId)}`).then((r) => r.json());
-      const body = $("dialogBody");
-      body.replaceChildren();
-      $("dialogTitle").textContent = `Trace ${traceId}`;
+      try {
+        const data = await apiFetch(`/api/traces/${encodeURIComponent(traceId)}`);
+        const body = $("dialogBody");
+        body.replaceChildren();
+        $("dialogTitle").textContent = `Trace ${traceId}`;
 
-      const t = data.trace;
-      body.appendChild(el("p", { class: "mono muted" }, `${t.agent_id}@${t.agent_version} | env=${t.environment} | latency=${t.latency_ms}ms | cost=$${t.cost_usd}`));
-      body.appendChild(el("h3", {}, "Task Input"));
-      body.appendChild(el("pre", {}, t.task_input));
-      body.appendChild(el("h3", {}, "Final Output"));
-      body.appendChild(el("pre", {}, t.output));
+        const t = data.trace;
+        body.appendChild(el("p", { class: "mono muted" }, `${t.agent_id}@${t.agent_version} | env=${t.environment} | assurance=${t.assurance_level || "full"} | latency=${t.latency_ms}ms | cost=$${t.cost_usd}`));
+        body.appendChild(el("h3", {}, "Task Input"));
+        body.appendChild(el("pre", {}, t.task_input));
+        body.appendChild(el("h3", {}, "Final Output"));
+        body.appendChild(el("pre", {}, t.output));
 
-      body.appendChild(el("h3", {}, "Verifier Evaluations"));
-      for (const ev of (data.evaluations || [])) {
-        body.appendChild(el("p", { class: "mono" }, `Stage: ${ev.stage} | Reward: ${ev.cumulative_reward} | Alerts: ${(ev.alerts || []).join(", ") || "none"}`));
-        body.appendChild(el("pre", {}, JSON.stringify(ev.results, null, 2)));
+        body.appendChild(el("h3", {}, "Verifier Evaluations & Provenance"));
+        for (const ev of (data.evaluations || [])) {
+          body.appendChild(el("p", { class: "mono" }, `Stage: ${ev.stage} | Reward: ${ev.cumulative_reward} | Digest: ${(ev.evaluator_digest || "").slice(0, 12)} | Alerts: ${(ev.alerts || []).join(", ") || "none"}`));
+          body.appendChild(el("pre", {}, JSON.stringify(ev.results, null, 2)));
+        }
+
+        body.appendChild(el("h3", {}, "Trajectory & Environment State"));
+        body.appendChild(el("pre", {}, JSON.stringify({ trajectory: t.trajectory, tool_calls: t.tool_calls, final_env_state: t.final_env_state }, null, 2)));
+
+        $("traceDialog").showModal();
+      } catch (err) {
+        showBanner(err.message, "err");
       }
-
-      body.appendChild(el("h3", {}, "Trajectory & Environment State"));
-      body.appendChild(el("pre", {}, JSON.stringify({ trajectory: t.trajectory, tool_calls: t.tool_calls, final_env_state: t.final_env_state }, null, 2)));
-
-      $("traceDialog").showModal();
     }
+
+    $("saveTokenBtn").addEventListener("click", () => {
+      const val = $("tokenInput").value.trim();
+      if (val) sessionStorage.setItem(TOKEN_KEY, val);
+      else sessionStorage.removeItem(TOKEN_KEY);
+      updatePrincipalBadge();
+      loadDashboard();
+    });
 
     $("closeDialogBtn").addEventListener("click", () => $("traceDialog").close());
     $("traceDialog").addEventListener("click", (e) => {
@@ -423,7 +680,6 @@
     $("queryForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const agent = $("agentSelect").value;
-      const role = $("roleSelect").value;
       const query = $("queryInput").value.trim();
       if (!query) return;
 
@@ -436,23 +692,24 @@
 
       try {
         const endpoint = agent === "rag" ? "/api/chat/rag" : "/api/agents/it-crm/run";
-        const resp = await fetch(endpoint, {
+        const payload = await apiFetch(endpoint, {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-User-Roles": role },
-          body: JSON.stringify({ query, roles: [role] }),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, version: "active", await_async_grading: true }),
         });
-        const payload = await resp.json();
         box.replaceChildren();
         box.appendChild(el("pre", {}, JSON.stringify(payload, null, 2)));
         await loadDashboard();
       } catch (err) {
-        box.replaceChildren(el("pre", {}, `Request error: ${err}`));
+        box.replaceChildren(el("pre", {}, `Request error: ${err.message}`));
       } finally {
         btn.disabled = false;
         btn.textContent = "Run Gated";
       }
     });
 
+    $("tokenInput").value = getToken();
+    updatePrincipalBadge();
     loadDashboard();
   </script>
 </body>

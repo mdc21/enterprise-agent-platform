@@ -244,6 +244,22 @@ class SQLiteTraceStore(TraceStore):
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # 1. Detect pre-Wave-3 legacy `audit_events` lacking `seq`/`hash` columns
+            existing_audit_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+            legacy_audit_renamed = False
+            if existing_audit_cols and "hash" not in existing_audit_cols:
+                conn.execute("ALTER TABLE audit_events RENAME TO audit_events_legacy_v0")
+                legacy_audit_renamed = True
+                if self.audit_log_path.exists():
+                    archive_path = self.store_dir / "audit_trail.legacy_v0.jsonl"
+                    if not archive_path.exists():
+                        self.audit_log_path.rename(archive_path)
+                    else:
+                        self.audit_log_path.unlink()
+
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS trace_revisions (
@@ -381,6 +397,83 @@ class SQLiteTraceStore(TraceStore):
                 END;
                 """
             )
+
+            # 2. Migrate legacy `audit_events_legacy_v0` forward into hash-chained `audit_events` + JSONL
+            if legacy_audit_renamed:
+                legacy_rows = conn.execute(
+                    "SELECT timestamp, event_type, payload_json FROM audit_events_legacy_v0 ORDER BY id ASC"
+                ).fetchall()
+                prev_hash = GENESIS_HASH
+                jsonl_lines: list[str] = []
+                for seq, row in enumerate(legacy_rows, start=1):
+                    ts = str(row["timestamp"])
+                    ev_type = str(row["event_type"])
+                    try:
+                        payload_obj = json.loads(str(row["payload_json"]))
+                    except json.JSONDecodeError:
+                        payload_obj = {"raw": str(row["payload_json"])}
+                    canonical_payload = json.dumps(
+                        payload_obj, sort_keys=True, separators=(",", ":"), default=str
+                    )
+                    ev_hash = compute_audit_hash(
+                        seq=seq,
+                        timestamp=ts,
+                        event_type=ev_type,
+                        canonical_payload_json=canonical_payload,
+                        prev_hash=prev_hash,
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO audit_events (seq, timestamp, event_type, payload_json, prev_hash, hash)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (seq, ts, ev_type, canonical_payload, prev_hash, ev_hash),
+                    )
+                    jsonl_lines.append(
+                        json.dumps(
+                            {
+                                "seq": seq,
+                                "timestamp": ts,
+                                "event_type": ev_type,
+                                "payload": payload_obj,
+                                "prev_hash": prev_hash,
+                                "hash": ev_hash,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            default=str,
+                        )
+                    )
+                    prev_hash = ev_hash
+                if jsonl_lines:
+                    self.audit_log_path.write_text(
+                        "\n".join(jsonl_lines) + "\n", encoding="utf-8"
+                    )
+
+            # 3. Migrate legacy `traces` table into `trace_revisions` (revision=1) if not yet migrated
+            has_legacy_traces = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='traces'"
+                ).fetchone()
+                is not None
+            )
+            if has_legacy_traces:
+                rev_count = int(
+                    conn.execute("SELECT COUNT(*) FROM trace_revisions").fetchone()[0]
+                )
+                if rev_count == 0:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO trace_revisions (
+                            trace_id, revision, timestamp, agent_id, agent_version, environment,
+                            task_id, latency_ms, cost_usd, fallback_triggered, hitl_escalated, payload_json
+                        )
+                        SELECT
+                            trace_id, 1, timestamp, agent_id, agent_version, environment,
+                            task_id, latency_ms, cost_usd, fallback_triggered, hitl_escalated, payload_json
+                        FROM traces
+                        """
+                    )
 
     def log_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
         ts = utc_now_iso()
