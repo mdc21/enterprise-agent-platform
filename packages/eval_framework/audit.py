@@ -85,27 +85,35 @@ def try_create_git_branch(repo_root: Path, branch_name: str) -> str | None:
 def render_audit_report_markdown(report: FixerRunReport) -> str:
     """Render a complete, traceable Markdown audit report linking every edit to failing traces."""
     p = report.promotion
-    status_badge = "PROMOTED" if p.promoted else "REJECTED"
+    status_badge = p.verdict.upper()
 
     lines: list[str] = [
         f"# Fixer Optimization Audit Report: `{report.baseline_version}` → `{report.candidate_version}`",
         "",
         f"- **Run ID:** `{report.run_id}`",
         f"- **Timestamp (UTC):** `{report.timestamp}`",
-        f"- **Promotion Decision:** **{status_badge}**",
+        f"- **Promotion Verdict:** **{status_badge}** (promoted version: `{report.promoted_version or 'none'}`)",
+        f"- **Validity / Power:** `{p.validity_status}` / `{p.power_status}` (`{p.paired_task_count}` paired tasks, min `{p.min_tasks_required}`, invalid trial rate `{p.invalid_trial_rate:.1%}`)",
+        f"- **Protected Evaluator Digest:** `{p.baseline_evaluator_digest or report.evaluator_digest}` (tampering: `{p.tampering_detected}`)",
+        f"- **Candidate Directory:** `{report.candidate_dir or 'n/a'}`",
+        f"- **Interleaving Seed:** `{report.interleaving_seed}`",
         f"- **Git Branch:** `{report.git_branch or 'n/a (local diff only)'}`",
         "",
-        "## 1. Promotion Gate Verdict",
+        "## 1. Statistical Gate v2 Verdict",
         "",
         "| Metric | Baseline (`"
         + report.baseline_version
         + "`) | Candidate (`"
         + report.candidate_version
-        + "`) | Delta / Check |",
+        + "`) | Delta / Statistical Check |",
         "|---|---:|---:|---|",
         (
             f"| Validation Mean Reward | {p.baseline_val_reward:.4f} | {p.candidate_val_reward:.4f} "
-            f"| `{p.reward_delta:+.4f}` (min required `+{p.min_required_gain:.2f}`) |"
+            f"| `{p.reward_delta:+.4f}` (effective min `+{p.effective_min_gain:.4f}`, A/A noise `{p.aa_noise_floor:.4f}`) |"
+        ),
+        (
+            f"| Paired Bootstrap 90% CI | — | — "
+            f"| `[{p.ci_lower_90:+.4f}, {p.ci_upper_90:+.4f}]` (SE `{p.bootstrap_se:.4f}`, lower must be `> 0`) |"
         ),
         (
             f"| Validation Worst-Case (Min) | {report.val_baseline.min_reward:.4f} "
@@ -124,6 +132,15 @@ def render_audit_report_markdown(report: FixerRunReport) -> str:
 
     if p.blocking_regressions:
         lines.append(f"**Blocking Floor Regressions:** {', '.join(p.blocking_regressions)}")
+        lines.append("")
+    if p.relative_verifier_regressions:
+        lines.append(f"**Relative Verifier Regressions:** {', '.join(p.relative_verifier_regressions)}")
+        lines.append("")
+    if p.composition_shift_verifiers:
+        lines.append(
+            f"**Activation Composition Shift:** {', '.join(p.composition_shift_verifiers)} "
+            f"(common-verifier reward delta: `{p.common_verifier_reward_delta}`)"
+        )
         lines.append("")
     if p.reasons:
         lines.append("**Gate Evaluation Notes:**")
@@ -170,21 +187,27 @@ def render_audit_report_markdown(report: FixerRunReport) -> str:
 
     lines.extend(
         [
-            "## 4. Per-Verifier Validation Breakdown",
+            "## 4. Per-Verifier Validation Breakdown & Activation Rates",
             "",
-            "| Verifier | Baseline Mean | Candidate Mean | Candidate Min |",
-            "|---|---:|---:|---:|",
+            "| Verifier | Baseline Mean | Candidate Mean | Candidate Min | Base Activation | Cand Activation |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
     )
     all_vids = sorted(
         set(report.val_baseline.per_verifier_mean.keys())
         | set(report.val_candidate.per_verifier_mean.keys())
+        | set(p.activation_rates_baseline.keys())
+        | set(p.activation_rates_candidate.keys())
     )
     for vid in all_vids:
         b_mean = report.val_baseline.per_verifier_mean.get(vid, 0.0)
         c_mean = report.val_candidate.per_verifier_mean.get(vid, 0.0)
         c_min = report.val_candidate.per_verifier_min.get(vid, 0.0)
-        lines.append(f"| `{vid}` | {b_mean:.4f} | {c_mean:.4f} | {c_min:.4f} |")
+        b_act = p.activation_rates_baseline.get(vid, 0.0)
+        c_act = p.activation_rates_candidate.get(vid, 0.0)
+        lines.append(
+            f"| `{vid}` | {b_mean:.4f} | {c_mean:.4f} | {c_min:.4f} | {b_act:.0%} | {c_act:.0%} |"
+        )
 
     lines.extend(["", "## 5. Bundle Diff (`vN` vs `vN+1`)", ""])
     if report.git_diff:

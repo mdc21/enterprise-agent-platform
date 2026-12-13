@@ -1,0 +1,9 @@
+tools:
+  search_knowledge_base:
+    mutating: false
+    risk_level: low
+    required_roles: []
+    required_params:
+      - query
+    policy_limits:
+      top_k: 20

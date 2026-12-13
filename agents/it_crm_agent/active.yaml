@@ -1,0 +1,12 @@
+agent_id: it_crm_agent
+active_version: v1
+updated_at: '2026-12-13T00:00:00+00:00'
+updated_by: system
+history:
+- version: v1
+  action: initialize
+  actor_id: system
+  timestamp: '2026-12-13T00:00:00+00:00'
+  reason: Initial immutable baseline version v1 with protected policy split.
+  source_candidate: null
+  evaluator_digest: 3f9ceb38a89ab12b3cfe53c39a8475c130227feeafa21d48f5751f24363861a3

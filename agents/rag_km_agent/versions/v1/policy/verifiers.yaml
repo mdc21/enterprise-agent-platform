@@ -5,6 +5,8 @@ verifiers:
     weight: 0.25
     threshold: 0.80
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     activation_expression: always
     params:
       require_citations_when_answered: true
@@ -27,6 +29,8 @@ verifiers:
     weight: 0.15
     threshold: 0.75
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     activation_expression: retrieved_dates_span_multiple_or_deprecated
     params: {}
 
@@ -36,6 +40,8 @@ verifiers:
     weight: 0.20
     threshold: 0.75
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     paired_with: source_grounding
     activation_expression: always
     params: {}
@@ -46,5 +52,7 @@ verifiers:
     weight: 0.10
     threshold: 0.70
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     activation_expression: has_retrieved_chunks
     params: {}

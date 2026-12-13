@@ -1,0 +1,44 @@
+tools:
+  lookup_ticket:
+    mutating: false
+    risk_level: low
+    required_roles: []
+    required_params:
+      - ticket_id
+    policy_limits: {}
+  update_ticket_status:
+    mutating: true
+    risk_level: medium
+    required_roles:
+      - support_tier1
+      - support_tier2
+      - finance_approver
+      - it_admin
+      - admin
+    required_params:
+      - ticket_id
+      - status
+    policy_limits: {}
+  issue_refund:
+    mutating: true
+    risk_level: high
+    required_roles:
+      - support_tier2
+      - finance_approver
+      - admin
+    required_params:
+      - ticket_id
+      - invoice_id
+      - amount_usd
+    policy_limits:
+      amount_usd: 500
+  reset_mfa_token:
+    mutating: true
+    risk_level: high
+    required_roles:
+      - it_admin
+      - admin
+    required_params:
+      - employee_id
+      - ticket_id
+    policy_limits: {}

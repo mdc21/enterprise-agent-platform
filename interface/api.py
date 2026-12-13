@@ -30,11 +30,15 @@ from agents.it_crm_agent.config import (
     DEFAULT_DATASETS_DIR as IT_CRM_DATASETS_DIR,
 )
 from agents.it_crm_agent.config import (
+    IT_CRM_ROOT,
     load_it_crm_bundle,
     parse_it_crm_domain_config,
 )
 from agents.it_crm_agent.mock_api_adapter import ITCRMMockAPIAdapter
 from agents.it_crm_agent.verifiers import build_it_crm_verifier_registry
+from agents.rag_km_agent.config import (
+    AGENT_ROOT as RAG_AGENT_ROOT,
+)
 from agents.rag_km_agent.config import (
     DEFAULT_DATASETS_DIR as RAG_DATASETS_DIR,
 )
@@ -57,19 +61,31 @@ from eval_framework.auth import (
 )
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
-from eval_framework.schemas import HITLApprovalRecord
+from eval_framework.schemas import AgentBundle, HITLApprovalRecord
 from eval_framework.trace_store import SQLiteTraceStore
 from eval_framework.verifier_engine import VerifierEngine
+from eval_framework.version_registry import VersionRegistry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+ALLOWED_AGENT_DIRS: dict[str, Path] = {
+    "rag_km_agent": RAG_AGENT_ROOT,
+    "it_crm_agent": IT_CRM_ROOT,
+}
 ALLOWED_DATASET_DIRS: dict[str, Path] = {
     "rag_km_agent": RAG_DATASETS_DIR,
     "it_crm_agent": IT_CRM_DATASETS_DIR,
 }
-ALLOWED_PROMOTE_SPLITS: frozenset[str] = frozenset({"failures", "train"})
+ALLOWED_PROMOTE_SPLITS: frozenset[str] = frozenset({"failures", "train", "val"})
 
 ApprovalExecutor = Callable[[HITLApprovalRecord], Any]
+
+
+def _validate_version_or_active(value: str) -> str:
+    cleaned = value.strip()
+    if cleaned.lower() == "active":
+        return "active"
+    return validate_version_id(cleaned)
 
 
 class RAGChatRequest(BaseModel):
@@ -78,7 +94,7 @@ class RAGChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1)
-    version: str = "v1"
+    version: str = "active"
     department: str | None = None
     include_deprecated: bool = False
     await_async_grading: bool = True
@@ -86,7 +102,7 @@ class RAGChatRequest(BaseModel):
     @field_validator("version")
     @classmethod
     def _check_version(cls, value: str) -> str:
-        return validate_version_id(value)
+        return _validate_version_or_active(value)
 
 
 class ITCRMRunRequest(BaseModel):
@@ -95,14 +111,14 @@ class ITCRMRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1)
-    version: str = "v1"
+    version: str = "active"
     seed_config: dict[str, Any] = Field(default_factory=dict)
     await_async_grading: bool = True
 
     @field_validator("version")
     @classmethod
     def _check_version(cls, value: str) -> str:
-        return validate_version_id(value)
+        return _validate_version_or_active(value)
 
 
 class HumanCalibrationReviewRequest(BaseModel):
@@ -118,7 +134,38 @@ class PromoteRegressionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     agent_id: Literal["rag_km_agent", "it_crm_agent"] = "rag_km_agent"
-    split: Literal["failures", "train"] = "failures"
+    split: Literal["failures", "train", "val"] = "failures"
+
+
+class RollbackVersionRequest(BaseModel):
+    """Control-plane request to roll back active.yaml to an immutable version."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_version: str
+    reason: str = Field(min_length=3)
+
+    @field_validator("target_version")
+    @classmethod
+    def _check_target_version(cls, value: str) -> str:
+        return validate_version_id(value)
+
+
+class HumanOverridePromoteRequest(BaseModel):
+    """Human override promotion for an insufficient-power candidate with mandatory reason."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_run_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=3)
+
+    @field_validator("candidate_run_id")
+    @classmethod
+    def _check_run_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+            raise ValueError("Invalid candidate_run_id: path separators are forbidden.")
+        return cleaned
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -154,6 +201,7 @@ def create_app(
     it_crm_bundle_override: Any | None = None,
     token_verifier: TokenVerifier | None = None,
     dataset_dirs_override: dict[str, Path] | None = None,
+    agent_dirs_override: dict[str, Path] | None = None,
     approval_executor: ApprovalExecutor | None = None,
 ) -> FastAPI:
     """Create a hardened FastAPI app with verified JWT/OIDC auth & HITL approvals."""
@@ -169,6 +217,7 @@ def create_app(
     gateway = llm_gateway or LLMGateway()
     verifier = token_verifier or TokenVerifier()
     dataset_dirs = dataset_dirs_override or ALLOWED_DATASET_DIRS
+    agent_dirs = agent_dirs_override or ALLOWED_AGENT_DIRS
     env_holder: dict[str, LocalRAGEnvironment | None] = {"rag_env": rag_env}
 
     shared_crm_adapter = ITCRMMockAPIAdapter()
@@ -192,16 +241,18 @@ def create_app(
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     def _get_rag_bundle(version: str):
-        validated = validate_version_id(version)
+        validated = _validate_version_or_active(version)
         if rag_bundle_override is not None:
             return rag_bundle_override
-        return load_agent_bundle(version=validated)
+        versions_dir = agent_dirs["rag_km_agent"] / "versions"
+        return load_agent_bundle(version=validated, versions_dir=versions_dir)
 
     def _get_it_crm_bundle(version: str):
-        validated = validate_version_id(version)
+        validated = _validate_version_or_active(version)
         if it_crm_bundle_override is not None:
             return it_crm_bundle_override
-        return load_it_crm_bundle(version=validated)
+        versions_dir = agent_dirs["it_crm_agent"] / "versions"
+        return load_it_crm_bundle(version=validated, versions_dir=versions_dir)
 
     def _get_rag_env(version: str) -> LocalRAGEnvironment:
         if env_holder["rag_env"] is not None:
@@ -242,11 +293,12 @@ def create_app(
     ) -> dict[str, Any]:
         agents_info = []
         for loader in (_get_rag_bundle, _get_it_crm_bundle):
-            bundle = loader("v1")
+            bundle = loader("active")
             agents_info.append(
                 {
                     "agent_id": bundle.manifest.agent_id,
                     "version": bundle.manifest.version,
+                    "evaluator_digest": bundle.protected_digest,
                     "description": bundle.manifest.description,
                     "execution_profile": bundle.manifest.execution_profile.model_dump(mode="json"),
                     "model_routing": bundle.manifest.model_routing.model_dump(mode="json"),
@@ -254,6 +306,89 @@ def create_app(
                 }
             )
         return {"agents": agents_info, "actor": principal.user_id}
+
+    @app.get("/api/agents/{agent_id}/versions")
+    async def get_agent_versions(
+        agent_id: Literal["rag_km_agent", "it_crm_agent"],
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "approver", "admin"})
+        registry = VersionRegistry(agent_dirs[agent_id])
+        active_cfg = registry.read_active_config()
+        return {
+            "agent_id": agent_id,
+            "active_version": active_cfg.active_version,
+            "versions": registry.list_versions(),
+            "active_config": active_cfg.model_dump(mode="json"),
+        }
+
+    @app.post("/api/agents/{agent_id}/rollback")
+    async def rollback_agent_version(
+        agent_id: Literal["rag_km_agent", "it_crm_agent"],
+        req: RollbackVersionRequest,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"admin"})
+        registry = VersionRegistry(agent_dirs[agent_id])
+        try:
+            previous = registry.resolve_active_version()
+            target = registry.rollback(
+                req.target_version,
+                actor_id=principal.user_id,
+                reason=req.reason,
+                trace_store=store,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "agent_id": agent_id,
+            "previous_version": previous,
+            "active_version": target,
+            "actor_id": principal.user_id,
+            "reason": req.reason,
+        }
+
+    @app.post("/api/agents/{agent_id}/promote-override")
+    async def promote_candidate_override(
+        agent_id: Literal["rag_km_agent", "it_crm_agent"],
+        req: HumanOverridePromoteRequest,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"approver", "admin"})
+        registry = VersionRegistry(agent_dirs[agent_id])
+        cand_dir = (registry.candidates_dir / req.candidate_run_id).resolve()
+        if cand_dir.parent != registry.candidates_dir.resolve() or not cand_dir.exists():
+            raise HTTPException(
+                status_code=404, detail=f"Candidate '{req.candidate_run_id}' not found."
+            )
+        # Tampering is NEVER overridable — enforce protected digest equality against active baseline
+        baseline_bundle = registry.load_version("active")
+        candidate_bundle = AgentBundle.from_dir(cand_dir)
+        if candidate_bundle.protected_digest != baseline_bundle.protected_digest:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Tampering detected: candidate protected policy/evaluator digest differs "
+                    "from active baseline. Human override is forbidden."
+                ),
+            )
+        new_version = registry.promote_candidate(
+            cand_dir,
+            actor_id=principal.user_id,
+            reason=req.reason,
+            human_override=True,
+            trace_store=store,
+        )
+        return {
+            "agent_id": agent_id,
+            "promoted_version": new_version,
+            "candidate_run_id": req.candidate_run_id,
+            "actor_id": principal.user_id,
+            "reason": req.reason,
+            "evaluator_digest": baseline_bundle.protected_digest,
+        }
 
     @app.post("/api/chat/rag")
     async def chat_rag(

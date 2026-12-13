@@ -8,9 +8,11 @@ from pydantic import BaseModel, Field
 
 from eval_framework.auth import validate_version_id
 from eval_framework.schemas import AgentBundle
+from eval_framework.version_registry import VersionRegistry
 
 IT_CRM_ROOT = Path(__file__).resolve().parent
 DEFAULT_VERSIONS_DIR = IT_CRM_ROOT / "versions"
+DEFAULT_CANDIDATES_DIR = IT_CRM_ROOT / "candidates"
 DEFAULT_DATASETS_DIR = IT_CRM_ROOT / "datasets"
 
 
@@ -37,11 +39,16 @@ def parse_it_crm_domain_config(bundle: AgentBundle) -> ITCRMDomainConfig:
 
 
 def load_it_crm_bundle(
-    version: str = "v1",
+    version: str = "active",
     versions_dir: Path | None = None,
 ) -> AgentBundle:
-    validated_version = validate_version_id(version)
+    """Load an immutable canonical AgentBundle (resolves `active.yaml` when version='active')."""
     base_dir = (versions_dir or DEFAULT_VERSIONS_DIR).resolve()
+    if version.strip().lower() == "active":
+        registry = VersionRegistry(base_dir.parent)
+        validated_version = registry.resolve_active_version()
+    else:
+        validated_version = validate_version_id(version)
     bundle_dir = (base_dir / validated_version).resolve()
     if bundle_dir.parent != base_dir:
         raise ValueError(f"Version path traversal blocked: '{version}'")

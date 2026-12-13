@@ -1,0 +1,12 @@
+agent_id: rag_km_agent
+active_version: v1
+updated_at: '2026-12-13T00:00:00+00:00'
+updated_by: system
+history:
+- version: v1
+  action: initialize
+  actor_id: system
+  timestamp: '2026-12-13T00:00:00+00:00'
+  reason: Initial immutable baseline version v1 with protected policy split.
+  source_candidate: null
+  evaluator_digest: 84dd285347ef7647b4e88da4d282c072b060401a3ae8ac13610eeba85038297e

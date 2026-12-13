@@ -1,24 +1,25 @@
-"""Offline Variance-Aware Benchmark Runner & Six-Step Fixer Optimization Loop.
+"""Offline Variance-Aware Benchmark Runner & Six-Step Fixer Optimization Loop (Wave 2).
 
-Implements Functional Spec Section 4.B-C & Tech Spec Section 1.C, 3.D:
-1. Initialize baseline AgentBundle (vN)
-2. Evaluate vN on Train Suite (N=3 trials per task) via EnvironmentAdapter
-3. Aggregate cumulative reward & cluster lowest-scoring trajectories by failure mode
-4. Diagnose & Patch using restricted typed Core + Domain Plugin Fixer Tools -> vN+1
-5. Validate vN and vN+1 against the strictly hidden Validation Suite (N=3 trials)
-6. Promotion Gate: promote vN+1 iff val reward >= +0.03, zero blocking verifier
-   regresses below floor, and latency/cost stay within SLA bounds (< 15% increase).
+Implements Phase 3.5 Wave 2:
+- Writes candidates strictly to `candidates/<run_id>/`, NEVER directly to `versions/`.
+- Scores BOTH baseline and candidate arms with baseline's protected evaluators (`evaluator_bundle`).
+- Interleaves baseline and candidate trials per (task, trial) with a logged random seed.
+- Runs Statistical Gate v2 (paired bootstrap 90% CI over tasks, A/A noise floor,
+  all-verifier relative regression, activation-rate shift, 3-outcome promote/reject/inconclusive).
+- Leaves `versions/` completely untouched on reject or inconclusive; promotes only via VersionRegistry.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 import statistics
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from eval_framework.adapters.base import EnvironmentAdapter
 from eval_framework.audit import (
@@ -29,6 +30,7 @@ from eval_framework.audit import (
 from eval_framework.fixer_tools import FixerToolRegistry, PatchValidationError
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.schemas import (
+    AACalibrationRecord,
     AgentBundle,
     BenchmarkReport,
     BenchmarkTask,
@@ -36,12 +38,16 @@ from eval_framework.schemas import (
     FailureCluster,
     FixerRunReport,
     PatchAction,
-    PromotionDecision,
     TaskVarianceStats,
     TrialResult,
 )
+from eval_framework.statistical_gate import (
+    build_aa_calibration_record,
+    evaluate_statistical_gate_v2,
+)
 from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
+from eval_framework.version_registry import VersionRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +55,9 @@ OfflineAgentExecutor = Callable[
     [AgentBundle, BenchmarkTask, dict[str, Callable[..., Any]]],
     Awaitable[ExecutionBundle],
 ]
+
+# Backward-compatible alias pointing to Statistical Gate v2
+evaluate_promotion_gate = evaluate_statistical_gate_v2
 
 
 def increment_version_tag(version: str) -> str:
@@ -70,7 +79,6 @@ def load_benchmark_tasks(jsonl_path: Path | str) -> list[BenchmarkTask]:
         if not line.strip():
             continue
         raw = json.loads(line)
-        # Support both canonical BenchmarkTask JSON and lightweight RAG dataset rows
         if "user_context" in raw:
             tasks.append(BenchmarkTask.model_validate(raw))
         else:
@@ -93,7 +101,7 @@ def load_benchmark_tasks(jsonl_path: Path | str) -> list[BenchmarkTask]:
 
 
 class VarianceBenchmarkRunner:
-    """Runs N=3 variance-aware trials per task against an isolated EnvironmentAdapter."""
+    """Runs N=3 variance-aware trials (standalone or interleaved A/B) via EnvironmentAdapter."""
 
     def __init__(
         self,
@@ -103,104 +111,125 @@ class VarianceBenchmarkRunner:
         self.verifier_engine = verifier_engine
         self.trace_store = trace_store
 
-    async def run_suite(
+    async def _run_single_trial(
         self,
         *,
         suite_name: str,
         agent_bundle: AgentBundle,
-        tasks: list[BenchmarkTask],
+        evaluator_bundle: AgentBundle,
+        task: BenchmarkTask,
+        trial_idx: int,
         adapter_factory: Callable[[], EnvironmentAdapter],
         execute_agent: OfflineAgentExecutor,
-        trials_per_task: int = 3,
+    ) -> tuple[TrialResult, list[str]]:
+        """Execute one isolated trial and score it strictly with `evaluator_bundle`."""
+        adapter = adapter_factory()
+        adapter.setup(
+            {
+                "task_id": task.id,
+                "trial_index": trial_idx,
+                **task.seed_config,
+            }
+        )
+        try:
+            tools = adapter.get_tools()
+            exec_bundle = await execute_agent(agent_bundle, task, tools)
+        finally:
+            final_state = adapter.capture_state()
+
+        exec_bundle.environment = "offline_eval"
+        exec_bundle.task_id = task.id
+        exec_bundle.final_env_state = final_state
+        exec_bundle.metadata = {
+            **exec_bundle.metadata,
+            "suite_name": suite_name,
+            "trial_index": trial_idx,
+            "evaluator_digest": evaluator_bundle.protected_digest,
+            "expected": task.expected,
+        }
+
+        eval_rec = await self.verifier_engine.evaluate_stage(
+            exec_bundle,
+            evaluator_bundle,
+            modes=("pre_delivery", "async_post"),
+            stage="offline_full",
+            enforce_blocking_timeout=False,
+        )
+
+        self.trace_store.save_trace(exec_bundle, redact_pii=False)
+        self.trace_store.save_evaluation(eval_rec)
+
+        v_scores: dict[str, float] = {}
+        explanations: dict[str, str] = {}
+        failed_vids: list[str] = []
+        errored_vids: list[str] = []
+        active_vids: list[str] = []
+
+        for res in eval_rec.results:
+            if res.errored:
+                errored_vids.append(f"{res.verifier_id}({res.reason_code})")
+            if res.skipped:
+                continue
+            active_vids.append(res.verifier_id)
+            v_scores[res.verifier_id] = res.score
+            explanations[res.verifier_id] = res.explanation
+            if not res.passed:
+                failed_vids.append(res.verifier_id)
+
+        trial_invalidated = bool(errored_vids)
+        invalidation_reason = (
+            f"Verifier error(s): {', '.join(errored_vids)}" if trial_invalidated else None
+        )
+
+        total_tokens = int(
+            exec_bundle.token_usage.get("total_tokens")
+            or (
+                exec_bundle.token_usage.get("prompt_tokens", 0)
+                + exec_bundle.token_usage.get("candidates_tokens", 0)
+                + exec_bundle.token_usage.get("completion_tokens", 0)
+            )
+        )
+        trial = TrialResult(
+            task_id=task.id,
+            trial_index=trial_idx,
+            trace_id=exec_bundle.trace_id,
+            cumulative_reward=0.0 if trial_invalidated else eval_rec.cumulative_reward,
+            latency_ms=exec_bundle.latency_ms,
+            cost_usd=exec_bundle.cost_usd,
+            token_count=total_tokens,
+            verifier_scores=v_scores,
+            blocking_passed=False if trial_invalidated else eval_rec.passed_all_blocking,
+            failed_verifiers=failed_vids,
+            explanations=explanations,
+            invalidated=trial_invalidated,
+            invalidation_reason=invalidation_reason,
+        )
+        return trial, active_vids
+
+    @staticmethod
+    def _assemble_report(
+        *,
+        suite_name: str,
+        agent_bundle: AgentBundle,
+        evaluator_bundle: AgentBundle,
+        tasks: list[BenchmarkTask],
+        trials_by_task: dict[str, list[TrialResult]],
+        active_counts: dict[str, int],
+        trials_per_task: int,
     ) -> BenchmarkReport:
         task_stats_list: list[TaskVarianceStats] = []
         all_verifier_scores: dict[str, list[float]] = {}
+        valid_trial_total = 0
 
         for task in tasks:
-            trial_results: list[TrialResult] = []
-            for trial_idx in range(trials_per_task):
-                adapter = adapter_factory()
-                adapter.setup(
-                    {
-                        "task_id": task.id,
-                        "trial_index": trial_idx,
-                        **task.seed_config,
-                    }
-                )
-                try:
-                    tools = adapter.get_tools()
-                    exec_bundle = await execute_agent(agent_bundle, task, tools)
-                finally:
-                    final_state = adapter.capture_state()
-
-                exec_bundle.environment = "offline_eval"
-                exec_bundle.task_id = task.id
-                exec_bundle.final_env_state = final_state
-                exec_bundle.metadata = {
-                    **exec_bundle.metadata,
-                    "suite_name": suite_name,
-                    "trial_index": trial_idx,
-                    "expected": task.expected,
-                }
-
-                eval_rec = await self.verifier_engine.evaluate_stage(
-                    exec_bundle,
-                    agent_bundle,
-                    modes=("pre_delivery", "async_post"),
-                    stage="offline_full",
-                    enforce_blocking_timeout=False,
-                )
-
-                self.trace_store.save_trace(exec_bundle, redact_pii=False)
-                self.trace_store.save_evaluation(eval_rec)
-
-                v_scores: dict[str, float] = {}
-                explanations: dict[str, str] = {}
-                failed_vids: list[str] = []
-                errored_vids: list[str] = []
-                for res in eval_rec.results:
-                    if res.errored:
-                        errored_vids.append(f"{res.verifier_id}({res.reason_code})")
-                    if res.skipped:
-                        continue
-                    v_scores[res.verifier_id] = res.score
-                    explanations[res.verifier_id] = res.explanation
-                    if not eval_rec.has_verifier_errors:
-                        all_verifier_scores.setdefault(res.verifier_id, []).append(res.score)
-                    if not res.passed:
-                        failed_vids.append(res.verifier_id)
-
-                # Offline: an errored verifier invalidates the trial instead of shrinking denominator
-                trial_invalidated = bool(errored_vids)
-                invalidation_reason = (
-                    f"Verifier error(s): {', '.join(errored_vids)}" if trial_invalidated else None
-                )
-
-                total_tokens = int(
-                    exec_bundle.token_usage.get("total_tokens")
-                    or (
-                        exec_bundle.token_usage.get("prompt_tokens", 0)
-                        + exec_bundle.token_usage.get("candidates_tokens", 0)
-                        + exec_bundle.token_usage.get("completion_tokens", 0)
-                    )
-                )
-                trial_results.append(
-                    TrialResult(
-                        task_id=task.id,
-                        trial_index=trial_idx,
-                        trace_id=exec_bundle.trace_id,
-                        cumulative_reward=0.0 if trial_invalidated else eval_rec.cumulative_reward,
-                        latency_ms=exec_bundle.latency_ms,
-                        cost_usd=exec_bundle.cost_usd,
-                        token_count=total_tokens,
-                        verifier_scores=v_scores,
-                        blocking_passed=False if trial_invalidated else eval_rec.passed_all_blocking,
-                        failed_verifiers=failed_vids,
-                        explanations=explanations,
-                        invalidated=trial_invalidated,
-                        invalidation_reason=invalidation_reason,
-                    )
-                )
+            trial_results = trials_by_task.get(task.id, [])
+            if not trial_results:
+                continue
+            for t in trial_results:
+                if not t.invalidated:
+                    valid_trial_total += 1
+                    for vid, score in t.verifier_scores.items():
+                        all_verifier_scores.setdefault(vid, []).append(score)
 
             rewards = [t.cumulative_reward for t in trial_results]
             variance = statistics.pvariance(rewards) if len(rewards) > 1 else 0.0
@@ -224,6 +253,7 @@ class VarianceBenchmarkRunner:
                 agent_id=agent_bundle.manifest.agent_id,
                 agent_version=agent_bundle.manifest.version,
                 trials_per_task=trials_per_task,
+                evaluator_digest=evaluator_bundle.protected_digest,
             )
 
         per_verifier_mean = {
@@ -236,15 +266,23 @@ class VarianceBenchmarkRunner:
             for vid, scores in all_verifier_scores.items()
             if scores
         }
-
+        total_trials = sum(len(ts.trials) for ts in task_stats_list)
+        denom = valid_trial_total or total_trials or 1
+        activation_rates = {
+            v.verifier_id: round(active_counts.get(v.verifier_id, 0) / float(denom), 4)
+            for v in (evaluator_bundle.protected_policy.verifiers or evaluator_bundle.verifiers)
+            if v.enabled and v.mode in ("pre_delivery", "async_post")
+        }
         invalidated_count = sum(
             1 for ts in task_stats_list for t in ts.trials if t.invalidated
         )
+
         return BenchmarkReport(
             suite_name=suite_name,
             agent_id=agent_bundle.manifest.agent_id,
             agent_version=agent_bundle.manifest.version,
             trials_per_task=trials_per_task,
+            evaluator_digest=evaluator_bundle.protected_digest,
             task_stats=task_stats_list,
             mean_reward=round(statistics.mean(ts.mean_reward for ts in task_stats_list), 6),
             min_reward=round(min(ts.min_reward for ts in task_stats_list), 6),
@@ -257,7 +295,146 @@ class VarianceBenchmarkRunner:
             invalidated_trials=invalidated_count,
             per_verifier_mean=per_verifier_mean,
             per_verifier_min=per_verifier_min,
+            verifier_activation_rates=activation_rates,
         )
+
+    async def run_suite(
+        self,
+        *,
+        suite_name: str,
+        agent_bundle: AgentBundle,
+        tasks: list[BenchmarkTask],
+        adapter_factory: Callable[[], EnvironmentAdapter],
+        execute_agent: OfflineAgentExecutor,
+        trials_per_task: int = 3,
+        evaluator_bundle: AgentBundle | None = None,
+    ) -> BenchmarkReport:
+        eval_bundle = evaluator_bundle or agent_bundle
+        trials_by_task: dict[str, list[TrialResult]] = {t.id: [] for t in tasks}
+        active_counts: dict[str, int] = {}
+
+        for task in tasks:
+            for trial_idx in range(trials_per_task):
+                trial, active_vids = await self._run_single_trial(
+                    suite_name=suite_name,
+                    agent_bundle=agent_bundle,
+                    evaluator_bundle=eval_bundle,
+                    task=task,
+                    trial_idx=trial_idx,
+                    adapter_factory=adapter_factory,
+                    execute_agent=execute_agent,
+                )
+                trials_by_task[task.id].append(trial)
+                if not trial.invalidated:
+                    for vid in active_vids:
+                        active_counts[vid] = active_counts.get(vid, 0) + 1
+
+        return self._assemble_report(
+            suite_name=suite_name,
+            agent_bundle=agent_bundle,
+            evaluator_bundle=eval_bundle,
+            tasks=tasks,
+            trials_by_task=trials_by_task,
+            active_counts=active_counts,
+            trials_per_task=trials_per_task,
+        )
+
+    async def run_interleaved_ab(
+        self,
+        *,
+        suite_name: str,
+        baseline_bundle: AgentBundle,
+        candidate_bundle: AgentBundle,
+        tasks: list[BenchmarkTask],
+        adapter_factory: Callable[[], EnvironmentAdapter],
+        execute_agent: OfflineAgentExecutor,
+        trials_per_task: int = 3,
+        seed: int = 42,
+    ) -> tuple[BenchmarkReport, BenchmarkReport]:
+        """Run baseline and candidate trials interleaved per (task, trial) to cancel drift.
+
+        BOTH arms are always evaluated using `baseline_bundle`'s protected evaluators.
+        """
+        rng = random.Random(seed)
+        base_trials: dict[str, list[TrialResult]] = {t.id: [] for t in tasks}
+        cand_trials: dict[str, list[TrialResult]] = {t.id: [] for t in tasks}
+        base_active: dict[str, int] = {}
+        cand_active: dict[str, int] = {}
+
+        for task in tasks:
+            for trial_idx in range(trials_per_task):
+                order = ["baseline", "candidate"] if rng.random() < 0.5 else ["candidate", "baseline"]
+                for arm in order:
+                    bundle = baseline_bundle if arm == "baseline" else candidate_bundle
+                    trial, active_vids = await self._run_single_trial(
+                        suite_name=suite_name,
+                        agent_bundle=bundle,
+                        evaluator_bundle=baseline_bundle,  # ALWAYS baseline protected evaluators!
+                        task=task,
+                        trial_idx=trial_idx,
+                        adapter_factory=adapter_factory,
+                        execute_agent=execute_agent,
+                    )
+                    if arm == "baseline":
+                        base_trials[task.id].append(trial)
+                        if not trial.invalidated:
+                            for vid in active_vids:
+                                base_active[vid] = base_active.get(vid, 0) + 1
+                    else:
+                        cand_trials[task.id].append(trial)
+                        if not trial.invalidated:
+                            for vid in active_vids:
+                                cand_active[vid] = cand_active.get(vid, 0) + 1
+
+        base_report = self._assemble_report(
+            suite_name=suite_name,
+            agent_bundle=baseline_bundle,
+            evaluator_bundle=baseline_bundle,
+            tasks=tasks,
+            trials_by_task=base_trials,
+            active_counts=base_active,
+            trials_per_task=trials_per_task,
+        )
+        cand_report = self._assemble_report(
+            suite_name=suite_name,
+            agent_bundle=candidate_bundle,
+            evaluator_bundle=baseline_bundle,
+            tasks=tasks,
+            trials_by_task=cand_trials,
+            active_counts=cand_active,
+            trials_per_task=trials_per_task,
+        )
+        return base_report, cand_report
+
+    async def run_aa_calibration(
+        self,
+        *,
+        baseline_bundle: AgentBundle,
+        tasks: list[BenchmarkTask],
+        adapter_factory: Callable[[], EnvironmentAdapter],
+        execute_agent: OfflineAgentExecutor,
+        trials_per_task: int = 3,
+        seed: int = 101,
+    ) -> AACalibrationRecord:
+        """Run an interleaved A/A comparison (baseline vs itself) and persist noise floor."""
+        arm_a, arm_b = await self.run_interleaved_ab(
+            suite_name="aa_calibration",
+            baseline_bundle=baseline_bundle,
+            candidate_bundle=baseline_bundle,
+            tasks=tasks,
+            adapter_factory=adapter_factory,
+            execute_agent=execute_agent,
+            trials_per_task=trials_per_task,
+            seed=seed,
+        )
+        rec = build_aa_calibration_record(
+            baseline_bundle=baseline_bundle,
+            arm_a=arm_a,
+            arm_b=arm_b,
+            bootstrap_seed=seed,
+        )
+        self.trace_store.save_aa_calibration(rec)
+        return rec
 
 
 def cluster_failures(
@@ -265,11 +442,13 @@ def cluster_failures(
     *,
     score_cutoff: float = 0.85,
 ) -> list[FailureCluster]:
-    """Step 3: Cluster lowest-scoring trajectories by dominant failing verifier."""
+    """Step 3: Cluster lowest-scoring valid trajectories by dominant failing verifier."""
     buckets: dict[str, dict[str, Any]] = {}
 
     for ts in report.task_stats:
         for trial in ts.trials:
+            if trial.invalidated:
+                continue
             for vid, score in trial.verifier_scores.items():
                 if score >= score_cutoff and vid not in trial.failed_verifiers:
                     continue
@@ -301,94 +480,12 @@ def cluster_failures(
                 sample_explanations=data["explanations"][:5],
             )
         )
-    # Worst failure clusters first
     clusters.sort(key=lambda c: (c.mean_score, -len(c.affected_trace_ids)))
     return clusters
 
 
-def evaluate_promotion_gate(
-    baseline_bundle: AgentBundle,
-    candidate_bundle: AgentBundle,
-    val_baseline: BenchmarkReport,
-    val_candidate: BenchmarkReport,
-) -> PromotionDecision:
-    """Step 6: Enforce all three Promotion Gate conditions on the hidden Validation Suite."""
-    min_gain = baseline_bundle.manifest.promotion_min_reward_gain
-    profile = baseline_bundle.manifest.execution_profile
-
-    reward_delta = round(val_candidate.mean_reward - val_baseline.mean_reward, 6)
-    reasons: list[str] = []
-
-    # Condition 1: Validation cumulative reward improves by at least +0.03
-    gain_ok = reward_delta >= min_gain
-    reasons.append(
-        f"Validation reward delta {reward_delta:+.4f} "
-        f"({'PASS' if gain_ok else 'FAIL'}: requires >= +{min_gain:.2f})."
-    )
-
-    # Condition 2: No blocking verifier regresses below its floor threshold
-    blocking_regressions: list[str] = []
-    for spec in candidate_bundle.verifiers:
-        if not spec.enabled or spec.mode not in ("pre_action", "pre_delivery"):
-            continue
-        cand_score = val_candidate.per_verifier_mean.get(spec.verifier_id)
-        if cand_score is not None and cand_score < spec.threshold:
-            blocking_regressions.append(
-                f"{spec.verifier_id} ({cand_score:.4f} < floor {spec.threshold:.2f})"
-            )
-    blocking_ok = not blocking_regressions
-    reasons.append(
-        "All blocking verifiers above floor threshold (PASS)."
-        if blocking_ok
-        else f"Blocking verifier floor regressions (FAIL): {', '.join(blocking_regressions)}."
-    )
-
-    # Condition 3: Latency and token cost remain within Execution Profile SLA bounds (< 15% increase)
-    latency_change_pct = (
-        (val_candidate.mean_latency_ms - val_baseline.mean_latency_ms) / val_baseline.mean_latency_ms
-        if val_baseline.mean_latency_ms > 0
-        else 0.0
-    )
-    if val_baseline.mean_cost_usd > 0:
-        cost_change_pct = (
-            val_candidate.mean_cost_usd - val_baseline.mean_cost_usd
-        ) / val_baseline.mean_cost_usd
-    elif val_baseline.mean_tokens > 0:
-        cost_change_pct = (
-            val_candidate.mean_tokens - val_baseline.mean_tokens
-        ) / val_baseline.mean_tokens
-    else:
-        cost_change_pct = 0.0
-
-    latency_ok = latency_change_pct <= profile.max_latency_increase_pct
-    cost_ok = cost_change_pct <= profile.max_cost_increase_pct
-    reasons.append(
-        f"Latency change {latency_change_pct:+.1%} "
-        f"({'PASS' if latency_ok else 'FAIL'}: limit <= +{profile.max_latency_increase_pct:.0%})."
-    )
-    reasons.append(
-        f"Cost/token change {cost_change_pct:+.1%} "
-        f"({'PASS' if cost_ok else 'FAIL'}: limit <= +{profile.max_cost_increase_pct:.0%})."
-    )
-
-    promoted = gain_ok and blocking_ok and latency_ok and cost_ok
-    return PromotionDecision(
-        promoted=promoted,
-        baseline_version=baseline_bundle.manifest.version,
-        candidate_version=candidate_bundle.manifest.version,
-        baseline_val_reward=val_baseline.mean_reward,
-        candidate_val_reward=val_candidate.mean_reward,
-        reward_delta=reward_delta,
-        min_required_gain=min_gain,
-        blocking_regressions=blocking_regressions,
-        latency_change_pct=round(latency_change_pct, 4),
-        cost_change_pct=round(cost_change_pct, 4),
-        reasons=reasons,
-    )
-
-
 class FixerOptimizationLoop:
-    """Six-Step Automated Diagnostic & Patching Harness (Functional Spec Sec 4.C)."""
+    """Six-Step Automated Diagnostic & Patching Harness with Isolated Candidates & Stat Gate v2."""
 
     def __init__(
         self,
@@ -408,14 +505,14 @@ class FixerOptimizationLoop:
         baseline_bundle: AgentBundle,
         failure_clusters: list[FailureCluster],
     ) -> list[PatchAction]:
-        """Ask the Fixer Agent to propose strictly schema-validated patches from Train failures."""
+        """Ask the Fixer Agent to propose strictly schema-validated tunable patches."""
         if not failure_clusters:
             return []
 
         system_prompt = (
             "You are an Enterprise Agent Fixer Architect. Diagnose the root causes of the "
             "provided Train Suite failure clusters and propose minimal, high-impact patches "
-            "using ONLY the declared schema-validated patch tools.\n"
+            "using ONLY the declared schema-validated tunable patch tools.\n"
             "Rules:\n"
             "1. Inspect `current_domain_config` and `prompt_files` carefully before proposing edits.\n"
             "2. Directly address the root cause cited in `sample_explanations` (e.g., incorrect "
@@ -424,7 +521,7 @@ class FixerOptimizationLoop:
             "4. In `arguments`, include ONLY the specific fields you are changing (omit unchanged "
             "fields rather than passing null).\n"
             "5. Populate `target_trace_ids` with the exact failing trace IDs from the cluster.\n"
-            "6. Never invent unregistered tools.\n"
+            "6. You CANNOT modify protected policy, verifier floors, or RBAC files.\n"
             "Output strictly JSON of the form:\n"
             '{"patches": [{"tool_name": "...", "arguments": {...}, '
             '"target_trace_ids": ["..."], "rationale": "..."}]}'
@@ -465,26 +562,33 @@ class FixerOptimizationLoop:
         create_git_branch: bool = False,
         repo_root: Path | None = None,
         override_patches: list[PatchAction] | None = None,
+        candidates_dir: Path | None = None,
+        interleaving_seed: int = 42,
+        measure_aa_noise: bool = False,
+        auto_promote: bool = False,
+        actor_id: str = "fixer_loop",
     ) -> FixerRunReport:
-        """Execute all six steps of the Fixer Optimization Loop with full auditability."""
-        # Step 1: Initialize
+        """Execute all six steps of the Fixer Loop writing strictly to `candidates/<run_id>/`."""
+        run_id = str(uuid4())
         baseline_version = baseline_bundle.manifest.version
-        candidate_version = increment_version_tag(baseline_version)
+        candidate_label = f"cand_{run_id[:8]}"
+        evaluator_digest = baseline_bundle.protected_digest
 
         # Step 2: Evaluate vN on Train Suite (N=3 trials)
         train_baseline = await self.benchmark_runner.run_suite(
             suite_name="train",
             agent_bundle=baseline_bundle,
+            evaluator_bundle=baseline_bundle,
             tasks=train_tasks,
             adapter_factory=adapter_factory,
             execute_agent=execute_agent,
             trials_per_task=trials_per_task,
         )
 
-        # Step 3: Aggregate & cluster lowest-scoring trajectories by failure mode
+        # Step 3: Aggregate & cluster failures
         clusters = cluster_failures(train_baseline)
 
-        # Step 4: Diagnose & Patch vN -> vN+1 using restricted Core + Domain Plugin tools
+        # Step 4: Diagnose & Patch ONLY tunable files -> save to candidates/<run_id>/
         proposed = (
             override_patches
             if override_patches is not None
@@ -495,7 +599,7 @@ class FixerOptimizationLoop:
         candidate_bundle = candidate_bundle.model_copy(
             update={
                 "manifest": candidate_bundle.manifest.model_copy(
-                    update={"version": candidate_version}
+                    update={"version": candidate_label}
                 )
             }
         )
@@ -511,55 +615,75 @@ class FixerOptimizationLoop:
                 logger.warning("Rejected invalid Fixer patch %s: %s", patch.tool_name, exc)
                 self.trace_store.log_audit_event(
                     "fixer_patch_rejected",
-                    {"tool_name": patch.tool_name, "error": str(exc)},
+                    {"run_id": run_id, "tool_name": patch.tool_name, "error": str(exc)},
                 )
 
         git_branch: str | None = None
         if create_git_branch and repo_root is not None:
-            branch = f"fixer/{baseline_bundle.manifest.agent_id}-{candidate_version}"
+            branch = f"fixer/{baseline_bundle.manifest.agent_id}-{run_id[:8]}"
             git_branch = try_create_git_branch(repo_root, branch)
 
         baseline_dir = baseline_bundle.bundle_dir or (versions_dir / baseline_version)
-        candidate_dir = versions_dir / candidate_version
+        cand_root = candidates_dir or (versions_dir.parent / "candidates")
+        candidate_dir = cand_root / run_id
         candidate_bundle.save_to_dir(candidate_dir)
         candidate_bundle.bundle_dir = candidate_dir
 
-        # Step 5: Validate vN and vN+1 against the strictly hidden Validation Suite (N=3 trials)
-        val_baseline = await self.benchmark_runner.run_suite(
-            suite_name="validation",
-            agent_bundle=baseline_bundle,
-            tasks=val_tasks,
-            adapter_factory=adapter_factory,
-            execute_agent=execute_agent,
-            trials_per_task=trials_per_task,
+        # Optional A/A noise calibration lookup / measurement
+        judge_model = baseline_bundle.manifest.model_routing.cross_model_judge_model
+        aa_cal = self.trace_store.get_aa_calibration(
+            agent_id=baseline_bundle.manifest.agent_id,
+            evaluator_digest=evaluator_digest,
+            judge_model=judge_model,
         )
-        val_candidate = await self.benchmark_runner.run_suite(
+        if aa_cal is None and measure_aa_noise and val_tasks:
+            aa_cal = await self.benchmark_runner.run_aa_calibration(
+                baseline_bundle=baseline_bundle,
+                tasks=val_tasks,
+                adapter_factory=adapter_factory,
+                execute_agent=execute_agent,
+                trials_per_task=trials_per_task,
+                seed=interleaving_seed + 1000,
+            )
+
+        # Step 5: Interleaved hidden Validation A/B scored strictly with baseline protected evaluators
+        val_baseline, val_candidate = await self.benchmark_runner.run_interleaved_ab(
             suite_name="validation",
-            agent_bundle=candidate_bundle,
+            baseline_bundle=baseline_bundle,
+            candidate_bundle=candidate_bundle,
             tasks=val_tasks,
             adapter_factory=adapter_factory,
             execute_agent=execute_agent,
             trials_per_task=trials_per_task,
+            seed=interleaving_seed,
         )
 
-        # Step 6: Promotion Gate & Auditable Report
-        promotion = evaluate_promotion_gate(
+        # Step 6: Statistical Gate v2 (promote | reject | inconclusive)
+        promotion = evaluate_statistical_gate_v2(
             baseline_bundle,
             candidate_bundle,
             val_baseline,
             val_candidate,
+            aa_calibration=aa_cal,
+            bootstrap_seed=interleaving_seed,
         )
         diff_text = generate_bundle_unified_diff(
             baseline_dir,
             candidate_dir,
             baseline_label=baseline_version,
-            candidate_label=candidate_version,
+            candidate_label=candidate_label,
         )
 
         audit_path = candidate_dir / "audit_report.md"
+        promoted_version: str | None = None
         report = FixerRunReport(
+            run_id=run_id,
             baseline_version=baseline_version,
-            candidate_version=candidate_version,
+            candidate_version=candidate_label,
+            promoted_version=None,
+            candidate_dir=str(candidate_dir),
+            evaluator_digest=evaluator_digest,
+            interleaving_seed=interleaving_seed,
             train_baseline=train_baseline,
             failure_clusters=clusters,
             patches_applied=applied_patches,
@@ -572,14 +696,31 @@ class FixerOptimizationLoop:
         )
         write_audit_report(report, audit_path)
 
+        # Promote into immutable versions/vN+1 + update active.yaml ONLY when verdict == "promote"
+        if promotion.verdict == "promote" and auto_promote:
+            registry = VersionRegistry(versions_dir.parent)
+            promoted_version = registry.promote_candidate(
+                candidate_dir,
+                actor_id=actor_id,
+                reason=f"Statistical Gate v2 promoted run {run_id[:8]} (delta={promotion.reward_delta:+.4f}).",
+                trace_store=self.trace_store,
+            )
+            report = report.model_copy(update={"promoted_version": promoted_version})
+
         self.trace_store.log_audit_event(
             "fixer_run_completed",
             {
-                "run_id": report.run_id,
+                "run_id": run_id,
                 "baseline_version": baseline_version,
-                "candidate_version": candidate_version,
-                "promoted": promotion.promoted,
+                "candidate_dir": str(candidate_dir),
+                "promoted_version": promoted_version,
+                "verdict": promotion.verdict,
+                "power_status": promotion.power_status,
+                "validity_status": promotion.validity_status,
+                "evaluator_digest": evaluator_digest,
                 "reward_delta": promotion.reward_delta,
+                "ci_lower_90": promotion.ci_lower_90,
+                "ci_upper_90": promotion.ci_upper_90,
                 "patches_applied": len(applied_patches),
                 "audit_report_path": str(audit_path),
             },

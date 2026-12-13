@@ -98,7 +98,10 @@ AgentTurnCallback = Callable[[str, str | None, int], Awaitable[ExecutionBundle]]
 
 
 def _resolve_tool_policy(tool_name: str, agent_bundle: AgentBundle) -> dict[str, Any]:
-    """Read protected tool policy from manifest.tool_schemas (fail-closed if undeclared)."""
+    """Read protected tool policy from policy/tool_policy.yaml (fail-closed if undeclared)."""
+    protected_tp = agent_bundle.protected_policy.tool_policies.get(tool_name)
+    if protected_tp is not None:
+        return protected_tp.model_dump(mode="json")
     schema = agent_bundle.manifest.tool_schemas.get(tool_name)
     if schema is None:
         return {

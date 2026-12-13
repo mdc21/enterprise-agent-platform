@@ -216,8 +216,19 @@ async def test_it_crm_pre_action_hitl_and_state_mutations(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_it_crm_fixer_loop_promotes_v2_via_update_retry_policy(tmp_path: Path):
     """Proves eval_framework's Six-Step Fixer Loop works unmodified on IT/CRM agent."""
-    versions_dir = tmp_path / "it_crm_versions"
+    versions_dir = tmp_path / "it_crm_agent" / "versions"
     v1_bundle = _mock_it_crm_bundle(load_it_crm_bundle("v1"))
+    v1_bundle = v1_bundle.model_copy(
+        update={
+            "protected_policy": v1_bundle.protected_policy.model_copy(
+                update={
+                    "gate_policy": v1_bundle.protected_policy.gate_policy.model_copy(
+                        update={"min_tasks": 2}
+                    )
+                }
+            )
+        }
+    )
     v1_dir = v1_bundle.save_to_dir(versions_dir / "v1")
     v1_bundle = AgentBundle.from_dir(v1_dir)
 
@@ -239,11 +250,12 @@ async def test_it_crm_fixer_loop_promotes_v2_via_update_retry_policy(tmp_path: P
     val_tasks = load_benchmark_tasks(
         Path("agents/it_crm_agent/datasets/val.jsonl")
     )
-    assert len(train_tasks) == 7 and len(val_tasks) == 3
+    assert len(train_tasks) >= 30 and len(val_tasks) >= 15
 
     # Focus on transient retry tasks + compliant task for fast deterministic N=3 test
-    train_subset = [t for t in train_tasks if t.id in {"crm_train_002", "crm_train_007"}]
-    val_subset = [t for t in val_tasks if t.id in {"crm_val_001", "crm_val_003"}]
+    train_subset = [t for t in train_tasks if t.category == "transient_retry"][:2]
+    val_subset = [t for t in val_tasks if t.category == "transient_retry"][:2]
+    assert len(train_subset) >= 1 and len(val_subset) == 2
 
     active_bundle_ref: dict[str, AgentBundle] = {"current": v1_bundle}
 
@@ -282,10 +294,13 @@ async def test_it_crm_fixer_loop_promotes_v2_via_update_retry_policy(tmp_path: P
         execute_agent=_execute,
         trials_per_task=3,
         create_git_branch=False,
+        auto_promote=True,
     )
 
-    assert report.candidate_version == "v2"
+    assert report.candidate_version.startswith("cand_")
+    assert report.promoted_version == "v2"
     assert any(p.tool_name == "update_retry_policy" for p in report.patches_applied)
+    assert report.promotion.verdict == "promote"
     assert report.promotion.promoted is True
     assert report.promotion.reward_delta >= 0.03
     assert "max_retries: 3" in report.git_diff

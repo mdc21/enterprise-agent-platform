@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from eval_framework.pii_redactor import PIIRedactor
 from eval_framework.schemas import (
+    AACalibrationRecord,
     CalibrationAuditItem,
     EvaluationRecord,
     ExecutionBundle,
@@ -213,6 +214,16 @@ class SQLiteTraceStore(TraceStore):
                     payload_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+
+                CREATE TABLE IF NOT EXISTS aa_calibrations (
+                    calibration_key TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    evaluator_digest TEXT NOT NULL,
+                    judge_model TEXT NOT NULL,
+                    noise_floor REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -711,6 +722,55 @@ class SQLiteTraceStore(TraceStore):
             },
         )
         return updated
+
+    def save_aa_calibration(self, record: AACalibrationRecord) -> str:
+        """Persist measured A/A noise floor for (agent_id, evaluator_digest, judge_model)."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO aa_calibrations (
+                    calibration_key, agent_id, evaluator_digest, judge_model,
+                    noise_floor, created_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.calibration_key,
+                    record.agent_id,
+                    record.evaluator_digest,
+                    record.judge_model,
+                    record.noise_floor,
+                    record.created_at,
+                    record.model_dump_json(),
+                ),
+            )
+        self.log_audit_event(
+            "aa_calibration_recorded",
+            {
+                "calibration_key": record.calibration_key,
+                "agent_id": record.agent_id,
+                "evaluator_digest": record.evaluator_digest,
+                "judge_model": record.judge_model,
+                "noise_floor": record.noise_floor,
+            },
+        )
+        return record.calibration_key
+
+    def get_aa_calibration(
+        self,
+        *,
+        agent_id: str,
+        evaluator_digest: str,
+        judge_model: str,
+    ) -> AACalibrationRecord | None:
+        key = f"{agent_id}:{evaluator_digest}:{judge_model}"
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM aa_calibrations WHERE calibration_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return AACalibrationRecord.model_validate_json(row["payload_json"])
 
     def compute_judge_human_agreement(self) -> dict[str, dict[str, float]]:
         """Compute mean absolute error (MAE) and exact-band agreement per verifier."""

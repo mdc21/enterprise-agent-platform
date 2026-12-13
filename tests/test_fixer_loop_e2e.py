@@ -177,6 +177,13 @@ async def test_full_six_step_fixer_loop_promotes_v2_with_audit_diff(tmp_path: Pa
                 }
             ),
             "domain_config": v1_domain,
+            "protected_policy": v1_orig.protected_policy.model_copy(
+                update={
+                    "gate_policy": v1_orig.protected_policy.gate_policy.model_copy(
+                        update={"min_tasks": 2}
+                    )
+                }
+            ),
         }
     )
     v1_dir = v1_bundle.save_to_dir(versions_dir / "v1")
@@ -279,7 +286,13 @@ async def test_full_six_step_fixer_loop_promotes_v2_with_audit_diff(tmp_path: Pa
             query="What is the daily meal allowance and hotel cap for business travel?",
             category="recency_conflict",
             user_context=UserContext(user_id="eval", roles=["internal"]),
-        )
+        ),
+        BenchmarkTask(
+            id="v2",
+            query="What is the current home office ergonomic stipend?",
+            category="recency_conflict",
+            user_context=UserContext(user_id="eval", roles=["internal"]),
+        ),
     ]
 
     embedder = LocalHashEmbeddingProvider(dimension=128)
@@ -309,20 +322,26 @@ async def test_full_six_step_fixer_loop_promotes_v2_with_audit_diff(tmp_path: Pa
         execute_agent=_execute_agent,
         trials_per_task=3,
         create_git_branch=False,
+        auto_promote=True,
     )
 
     assert report.baseline_version == "v1"
-    assert report.candidate_version == "v2"
+    assert report.candidate_version.startswith("cand_")
+    assert report.promoted_version == "v2"
+    assert "candidates" in report.candidate_dir
     assert report.train_baseline.trials_per_task == 3
     assert report.val_candidate.trials_per_task == 3
     assert len(report.patches_applied) == 2
+    assert report.promotion.verdict == "promote"
     assert report.promotion.promoted is True
+    assert report.promotion.ci_lower_90 > 0.0
     assert report.promotion.reward_delta >= 0.03
     assert "include_deprecated: false" in report.git_diff
     assert report.audit_report_path is not None
 
     audit_md = Path(report.audit_report_path).read_text(encoding="utf-8")
-    assert "PROMOTED" in audit_md
+    assert "PROMOTE" in audit_md
+    assert "Evaluator Digest" in audit_md
     assert "Linked Failing Trace IDs" in audit_md
     assert "update_retrieval_config" in audit_md
     assert "```diff" in audit_md

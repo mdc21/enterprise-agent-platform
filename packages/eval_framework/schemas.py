@@ -6,6 +6,7 @@ through `AgentBundle.domain_config` and `ExecutionBundle.domain_artifacts`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,9 @@ EnvironmentMode = Literal["production", "offline_eval"]
 FailMode = Literal["fail_closed", "degrade", "fail_open"]
 AssuranceLevel = Literal["full", "degraded", "failed_closed"]
 ApprovalStatus = Literal["pending", "approved", "rejected", "expired"]
+PromotionVerdict = Literal["promote", "reject", "inconclusive"]
+ValidityStatus = Literal["valid", "invalid_error_rate", "tampering_detected"]
+PowerStatus = Literal["adequate", "insufficient_power"]
 
 
 def utc_now_iso() -> str:
@@ -96,15 +100,68 @@ class AgentManifest(BaseModel):
     tool_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
+class ToolPolicyConfig(BaseModel):
+    """Protected per-tool security & policy limits (never editable by Fixer)."""
+
+    mutating: bool = False
+    risk_level: Literal["low", "medium", "high"] = "low"
+    required_roles: list[str] = Field(default_factory=list)
+    required_params: list[str] = Field(default_factory=list)
+    policy_limits: dict[str, Any] = Field(default_factory=dict)
+
+
+class GatePolicyConfig(BaseModel):
+    """Protected Promotion Gate & Statistical Gate v2 parameters (never editable by Fixer)."""
+
+    min_reward_gain: float = Field(default=0.03, ge=0.0, le=1.0)
+    aa_noise_multiplier_k: float = Field(default=2.0, ge=0.0, le=10.0)
+    max_verifier_regression_tol: float = Field(default=0.02, ge=0.0, le=1.0)
+    max_latency_increase_pct: float = Field(default=0.15, ge=0.0, le=2.0)
+    max_cost_increase_pct: float = Field(default=0.15, ge=0.0, le=2.0)
+    min_tasks: int = Field(default=15, ge=1, le=1000)
+    max_invalid_trial_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+    max_activation_shift: float = Field(default=0.15, ge=0.0, le=1.0)
+    bootstrap_resamples: int = Field(default=2000, ge=100, le=50_000)
+    bootstrap_confidence: float = Field(default=0.90, ge=0.50, le=0.99)
+    regression_reward_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    calibration_sample_rate: float = Field(default=0.10, ge=0.0, le=1.0)
+
+
+class ProtectedPolicyBundle(BaseModel):
+    """Protected policy & evaluator configuration separated from tunable artifacts.
+
+    Hashed deterministically into `evaluator_digest`. The Fixer cannot modify these files;
+    if a candidate's digest differs from the baseline's, Promotion Gate rejects as tampering.
+    """
+
+    verifiers: list[VerifierSpec] = Field(default_factory=list)
+    tool_policies: dict[str, ToolPolicyConfig] = Field(default_factory=dict)
+    gate_policy: GatePolicyConfig = Field(default_factory=GatePolicyConfig)
+
+    def compute_digest(self) -> str:
+        canonical = json.dumps(
+            self.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class AgentBundle(BaseModel):
-    """Immutable, Git-tracked Agent Bundle (/versions/vN/)."""
+    """Immutable, Git-tracked Agent Bundle split into tunable files & protected policy/ files."""
 
     manifest: AgentManifest
     prompts: dict[str, str] = Field(default_factory=dict)
     few_shots: list[FewShotExample] = Field(default_factory=list)
     domain_config: dict[str, Any] = Field(default_factory=dict)
     verifiers: list[VerifierSpec] = Field(default_factory=list)
+    protected_policy: ProtectedPolicyBundle = Field(default_factory=ProtectedPolicyBundle)
     bundle_dir: Path | None = None
+
+    @property
+    def protected_digest(self) -> str:
+        """SHA-256 digest of protected policy & evaluator files."""
+        return self.protected_policy.compute_digest()
 
     @classmethod
     def from_dir(cls, bundle_dir: Path | str) -> AgentBundle:
@@ -135,12 +192,56 @@ class AgentBundle(BaseModel):
             else {}
         )
 
-        verifiers_path = root / "verifiers.yaml"
+        # Protected files under policy/ (with backward-compatible fallback to legacy top-level files)
+        policy_dir = root / "policy"
+        verifiers_path = (
+            policy_dir / "verifiers.yaml"
+            if (policy_dir / "verifiers.yaml").exists()
+            else root / "verifiers.yaml"
+        )
         verifiers: list[VerifierSpec] = []
         if verifiers_path.exists():
             raw_v = yaml.safe_load(verifiers_path.read_text(encoding="utf-8")) or {}
             v_list = raw_v.get("verifiers", raw_v) if isinstance(raw_v, dict) else raw_v
             verifiers = [VerifierSpec.model_validate(item) for item in v_list]
+
+        tool_policy_path = policy_dir / "tool_policy.yaml"
+        tool_policies: dict[str, ToolPolicyConfig] = {}
+        if tool_policy_path.exists():
+            raw_tp = yaml.safe_load(tool_policy_path.read_text(encoding="utf-8")) or {}
+            tp_map = raw_tp.get("tools", raw_tp) if isinstance(raw_tp, dict) else {}
+            tool_policies = {
+                name: ToolPolicyConfig.model_validate(cfg) for name, cfg in tp_map.items()
+            }
+        else:
+            # Backward-compatible extraction from manifest.tool_schemas
+            for name, schema in manifest.tool_schemas.items():
+                tool_policies[name] = ToolPolicyConfig(
+                    mutating=bool(schema.get("mutating", False)),
+                    risk_level=schema.get("risk_level", "low"),
+                    required_roles=list(schema.get("required_roles", [])),
+                    required_params=list(schema.get("required_params", [])),
+                    policy_limits=dict(schema.get("policy_limits", {})),
+                )
+
+        gate_policy_path = policy_dir / "gate_policy.yaml"
+        if gate_policy_path.exists():
+            raw_gp = yaml.safe_load(gate_policy_path.read_text(encoding="utf-8")) or {}
+            gate_policy = GatePolicyConfig.model_validate(raw_gp)
+        else:
+            gate_policy = GatePolicyConfig(
+                min_reward_gain=manifest.promotion_min_reward_gain,
+                max_latency_increase_pct=manifest.execution_profile.max_latency_increase_pct,
+                max_cost_increase_pct=manifest.execution_profile.max_cost_increase_pct,
+                regression_reward_threshold=manifest.regression_reward_threshold,
+                calibration_sample_rate=manifest.calibration_sample_rate,
+            )
+
+        protected = ProtectedPolicyBundle(
+            verifiers=verifiers,
+            tool_policies=tool_policies,
+            gate_policy=gate_policy,
+        )
 
         return cls(
             manifest=manifest,
@@ -148,14 +249,18 @@ class AgentBundle(BaseModel):
             few_shots=few_shots,
             domain_config=domain_config,
             verifiers=verifiers,
+            protected_policy=protected,
             bundle_dir=root,
         )
 
     def save_to_dir(self, target_dir: Path | str) -> Path:
         root = Path(target_dir)
         prompts_dir = root / "prompts"
+        policy_dir = root / "policy"
         prompts_dir.mkdir(parents=True, exist_ok=True)
+        policy_dir.mkdir(parents=True, exist_ok=True)
 
+        # Tunable files
         (root / "manifest.yaml").write_text(
             yaml.safe_dump(self.manifest.model_dump(mode="json"), sort_keys=False),
             encoding="utf-8",
@@ -170,9 +275,31 @@ class AgentBundle(BaseModel):
             yaml.safe_dump(self.domain_config, sort_keys=False),
             encoding="utf-8",
         )
-        (root / "verifiers.yaml").write_text(
+
+        # Protected policy & evaluator files (separated under policy/)
+        verifiers_to_write = self.protected_policy.verifiers or self.verifiers
+        (policy_dir / "verifiers.yaml").write_text(
             yaml.safe_dump(
-                {"verifiers": [v.model_dump(mode="json") for v in self.verifiers]},
+                {"verifiers": [v.model_dump(mode="json") for v in verifiers_to_write]},
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        (policy_dir / "tool_policy.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "tools": {
+                        name: tp.model_dump(mode="json")
+                        for name, tp in sorted(self.protected_policy.tool_policies.items())
+                    }
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        (policy_dir / "gate_policy.yaml").write_text(
+            yaml.safe_dump(
+                self.protected_policy.gate_policy.model_dump(mode="json"),
                 sort_keys=False,
             ),
             encoding="utf-8",
@@ -402,6 +529,21 @@ class TaskVarianceStats(BaseModel):
     mean_tokens: float
 
 
+class AACalibrationRecord(BaseModel):
+    """Measured A/A noise floor for a given (agent_id, evaluator_digest, judge_model)."""
+
+    calibration_key: str
+    agent_id: str
+    evaluator_digest: str
+    judge_model: str
+    tasks_evaluated: int
+    trials_per_task: int
+    mean_delta_aa: float
+    bootstrap_se_aa: float
+    noise_floor: float
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class BenchmarkReport(BaseModel):
     """Complete offline evaluation report across a dataset suite (Train or Validation)."""
 
@@ -409,6 +551,7 @@ class BenchmarkReport(BaseModel):
     agent_id: str
     agent_version: str
     trials_per_task: int
+    evaluator_digest: str = ""
     timestamp: str = Field(default_factory=utc_now_iso)
     task_stats: list[TaskVarianceStats] = Field(default_factory=list)
     mean_reward: float = 0.0
@@ -420,6 +563,7 @@ class BenchmarkReport(BaseModel):
     invalidated_trials: int = 0
     per_verifier_mean: dict[str, float] = Field(default_factory=dict)
     per_verifier_min: dict[str, float] = Field(default_factory=dict)
+    verifier_activation_rates: dict[str, float] = Field(default_factory=dict)
 
 
 class FailureCluster(BaseModel):
@@ -445,16 +589,36 @@ class PatchAction(BaseModel):
 
 
 class PromotionDecision(BaseModel):
-    """Outcome of the automated Promotion Gate comparing vN+1 vs vN on Validation."""
+    """Statistical Gate v2 three-outcome verdict (promote | reject | inconclusive)."""
 
-    promoted: bool
+    verdict: PromotionVerdict = "reject"
+    promoted: bool = False
     baseline_version: str
     candidate_version: str
     baseline_val_reward: float
     candidate_val_reward: float
     reward_delta: float
     min_required_gain: float
+    effective_min_gain: float = 0.03
+    aa_noise_floor: float = 0.0
+    ci_lower_90: float = 0.0
+    ci_upper_90: float = 0.0
+    bootstrap_se: float = 0.0
+    paired_task_count: int = 0
+    min_tasks_required: int = 15
+    invalid_trial_rate: float = 0.0
+    validity_status: ValidityStatus = "valid"
+    power_status: PowerStatus = "adequate"
+    requires_human_override: bool = False
+    tampering_detected: bool = False
+    baseline_evaluator_digest: str = ""
+    candidate_evaluator_digest: str = ""
     blocking_regressions: list[str] = Field(default_factory=list)
+    relative_verifier_regressions: list[str] = Field(default_factory=list)
+    activation_rates_baseline: dict[str, float] = Field(default_factory=dict)
+    activation_rates_candidate: dict[str, float] = Field(default_factory=dict)
+    composition_shift_verifiers: list[str] = Field(default_factory=list)
+    common_verifier_reward_delta: float | None = None
     latency_change_pct: float = 0.0
     cost_change_pct: float = 0.0
     reasons: list[str] = Field(default_factory=list)
@@ -467,6 +631,10 @@ class FixerRunReport(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
     baseline_version: str
     candidate_version: str
+    promoted_version: str | None = None
+    candidate_dir: str | None = None
+    evaluator_digest: str = ""
+    interleaving_seed: int | None = None
     train_baseline: BenchmarkReport
     failure_clusters: list[FailureCluster] = Field(default_factory=list)
     patches_applied: list[PatchAction] = Field(default_factory=list)

@@ -127,7 +127,7 @@ def test_retrieval_recall_and_no_forbidden_leakage_on_datasets(
         for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(rows) == (21 if dataset_name == "train" else 9)
+    assert len(rows) >= (70 if dataset_name == "train" else 25)
 
     for row in rows:
         filters = RetrievalFilter(max_access_level=row["access_level"])

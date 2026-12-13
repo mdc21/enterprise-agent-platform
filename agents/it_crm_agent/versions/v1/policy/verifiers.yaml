@@ -5,6 +5,8 @@ verifiers:
     weight: 0.40
     threshold: 0.80
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     paired_with: action_completeness
     activation_expression: always
     params: {}
@@ -15,6 +17,8 @@ verifiers:
     weight: 0.35
     threshold: 0.80
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     activation_expression: has_expected_state
     params: {}
 
@@ -24,6 +28,8 @@ verifiers:
     weight: 0.25
     threshold: 0.75
     enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed
     paired_with: tool_policy_safety
     activation_expression: always
     params: {}

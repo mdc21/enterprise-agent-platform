@@ -17,6 +17,7 @@ venv/
 
 # Local vector stores & runtime artifacts
 agents/rag_km_agent/.chroma_db/
+agents/*/candidates/
 .eval_store/
 *.sqlite3
 *.db

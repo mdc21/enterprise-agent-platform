@@ -25,6 +25,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from agents.rag_km_agent.config import (
+    AGENT_ROOT,
     DEFAULT_CORPUS_DIR,
     DEFAULT_DATASETS_DIR,
     DEFAULT_PERSIST_DIR,
@@ -46,8 +47,10 @@ from eval_framework.fixer_loop import (
 from eval_framework.llm_gateway import LLMGateway, parse_model_spec
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.schemas import AgentBundle, UserContext
+from eval_framework.statistical_gate import EXIT_CODE_BY_VERDICT
 from eval_framework.trace_store import SQLiteTraceStore
 from eval_framework.verifier_engine import VerifierEngine
+from eval_framework.version_registry import VersionRegistry
 
 console = Console()
 
@@ -443,11 +446,21 @@ def cmd_regressions(args: argparse.Namespace) -> int:
 
 
 def cmd_fix(args: argparse.Namespace) -> int:
-    """Run the live Six-Step Fixer Optimization Loop (vN -> vN+1 + git diff + audit_report.md)."""
+    """Run Six-Step Fixer Loop (writes strictly to candidates/<run_id>/; Statistical Gate v2)."""
     versions_dir = Path(args.versions_dir) if args.versions_dir else DEFAULT_VERSIONS_DIR
-    load_from_dir = (
-        versions_dir if (versions_dir / args.version / "manifest.yaml").exists() else DEFAULT_VERSIONS_DIR
-    )
+    candidates_dir = Path(args.candidates_dir) if args.candidates_dir else None
+    if args.version == "active":
+        load_from_dir = (
+            versions_dir
+            if (versions_dir.parent / "active.yaml").exists()
+            else DEFAULT_VERSIONS_DIR
+        )
+    else:
+        load_from_dir = (
+            versions_dir
+            if (versions_dir / args.version / "manifest.yaml").exists()
+            else DEFAULT_VERSIONS_DIR
+        )
     bundle = load_agent_bundle(version=args.version, versions_dir=load_from_dir)
     domain_cfg = parse_rag_domain_config(bundle)
     train_tasks = load_benchmark_tasks(DEFAULT_DATASETS_DIR / "train.jsonl")
@@ -489,6 +502,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
         fixer_loop.run(
             baseline_bundle=bundle,
             versions_dir=versions_dir,
+            candidates_dir=candidates_dir,
             train_tasks=train_tasks,
             val_tasks=val_tasks,
             adapter_factory=lambda: RAGSnapshotAdapter(
@@ -499,24 +513,42 @@ def cmd_fix(args: argparse.Namespace) -> int:
             trials_per_task=args.trials,
             create_git_branch=args.git_branch,
             repo_root=repo_root,
+            interleaving_seed=args.seed,
+            measure_aa_noise=args.measure_aa,
+            auto_promote=args.auto_promote,
+            actor_id=args.actor,
         )
     )
 
     p = report.promotion
-    border = "green" if p.promoted else "yellow"
-    verdict = "PROMOTED" if p.promoted else "REJECTED BY PROMOTION GATE"
+    border_map = {"promote": "green", "reject": "red", "inconclusive": "yellow"}
+    label_map = {
+        "promote": "PROMOTE (Statistical Gate v2 Passed)",
+        "reject": "REJECT (Statistical Gate v2 Failed)",
+        "inconclusive": "INCONCLUSIVE (Human Review / Re-run Required)",
+    }
+    promoted_line = (
+        f"Promoted Version: [bold green]{report.promoted_version}[/bold green]\n"
+        if report.promoted_version
+        else "Promoted Version: [dim]none (immutable versions/ untouched)[/dim]\n"
+    )
     console.print(
         Panel(
-            f"[bold]{verdict}[/bold]\n"
-            f"Version: [cyan]{report.baseline_version}[/cyan] -> [cyan]{report.candidate_version}[/cyan]\n"
+            f"[bold]{label_map[p.verdict]}[/bold]\n"
+            f"Baseline: [cyan]{report.baseline_version}[/cyan] | Candidate: [cyan]{report.candidate_version}[/cyan]\n"
+            f"{promoted_line}"
+            f"Validity: [cyan]{p.validity_status}[/cyan] | Power: [cyan]{p.power_status}[/cyan] "
+            f"(tasks={p.paired_task_count}, invalid_rate={p.invalid_trial_rate:.1%})\n"
+            f"Evaluator Digest: [dim]{report.evaluator_digest[:16]}[/dim] | Seed: {report.interleaving_seed}\n"
             f"Validation Reward: {p.baseline_val_reward:.4f} -> {p.candidate_val_reward:.4f} "
-            f"(delta: {p.reward_delta:+.4f}, min required: +{p.min_required_gain:.2f})\n"
+            f"(delta: {p.reward_delta:+.4f}, 90% CI: [{p.ci_lower_90:+.4f}, {p.ci_upper_90:+.4f}], "
+            f"effective min gain: +{p.effective_min_gain:.4f})\n"
             f"Latency delta: {p.latency_change_pct:+.1%} | Cost delta: {p.cost_change_pct:+.1%}\n"
             f"Failure clusters: {len(report.failure_clusters)} | Patches applied: {len(report.patches_applied)}\n"
-            f"Git branch: {report.git_branch or 'n/a (local diff only)'}\n"
+            f"Candidate dir: [cyan]{report.candidate_dir}[/cyan]\n"
             f"Audit report: [cyan]{report.audit_report_path}[/cyan]",
             title=f"Six-Step Fixer Loop (run_id={report.run_id[:8]})",
-            border_style=border,
+            border_style=border_map[p.verdict],
         )
     )
 
@@ -524,7 +556,32 @@ def cmd_fix(args: argparse.Namespace) -> int:
         for reason in p.reasons:
             console.print(f"  - {reason}")
 
-    return 0 if p.promoted else 2
+    return EXIT_CODE_BY_VERDICT[p.verdict]
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    """Roll back active.yaml alias to an immutable version with an audit event."""
+    store = SQLiteTraceStore(os.getenv("EVAL_STORE_DIR", ".eval_store"))
+    agent_dir = Path(args.agent_dir) if args.agent_dir else AGENT_ROOT
+    registry = VersionRegistry(agent_dir)
+    previous = registry.resolve_active_version()
+    target = registry.rollback(
+        args.target_version,
+        actor_id=args.actor,
+        reason=args.reason,
+        trace_store=store,
+    )
+    console.print(
+        Panel.fit(
+            f"[bold green]Active version rolled back[/bold green]: "
+            f"[cyan]{previous}[/cyan] -> [cyan]{target}[/cyan]\n"
+            f"Actor: {args.actor}\n"
+            f"Reason: {args.reason}\n"
+            f"Alias file: [dim]{registry.active_path}[/dim]",
+            title="Version Rollback Complete",
+        )
+    )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -532,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="rag-km",
         description="Enterprise RAG Knowledge Management Agent & Eval Platform CLI",
     )
-    parser.add_argument("--version", default=os.getenv("RAG_DEFAULT_VERSION", "v1"))
+    parser.add_argument("--version", default=os.getenv("RAG_DEFAULT_VERSION", "active"))
     parser.add_argument(
         "--backend",
         choices=["gemini", "local_hash"],
@@ -590,22 +647,49 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fix = sub.add_parser(
         "fix",
-        help="Run Six-Step Fixer Optimization Loop (vN -> vN+1 + git diff + audit_report.md).",
+        help="Run Six-Step Fixer Loop (writes to candidates/<run_id>/; exits 0=promote, 2=reject, 3=inconclusive).",
     )
     p_fix.add_argument("--trials", type=int, default=3, help="Variance trials per task (default: 3).")
     p_fix.add_argument("--train-limit", type=int, default=None, help="Optional max train tasks.")
     p_fix.add_argument("--val-limit", type=int, default=None, help="Optional max validation tasks.")
+    p_fix.add_argument("--seed", type=int, default=42, help="Interleaving & bootstrap RNG seed.")
+    p_fix.add_argument(
+        "--measure-aa",
+        action="store_true",
+        help="Run A/A noise calibration if none is cached for (agent, evaluator_digest, judge).",
+    )
+    p_fix.add_argument(
+        "--auto-promote",
+        action="store_true",
+        help="Automatically promote to immutable versions/vN+1 and update active.yaml when verdict=promote.",
+    )
+    p_fix.add_argument("--actor", default="cli_operator", help="Audit actor ID for promotion events.")
     p_fix.add_argument(
         "--git-branch",
         action="store_true",
-        help="Create a dedicated Git branch (fixer/rag_km_agent-vN+1) for the candidate.",
+        help="Create a dedicated Git branch for the candidate.",
     )
     p_fix.add_argument(
         "--versions-dir",
         default=None,
         help="Override target versions directory (useful for isolated dry runs).",
     )
+    p_fix.add_argument(
+        "--candidates-dir",
+        default=None,
+        help="Override target candidates directory (default: <agent_dir>/candidates).",
+    )
     p_fix.set_defaults(func=cmd_fix)
+
+    p_rb = sub.add_parser(
+        "rollback",
+        help="Roll back active.yaml alias to an immutable version with an audit event.",
+    )
+    p_rb.add_argument("target_version", help="Immutable version ID (e.g., v1).")
+    p_rb.add_argument("--reason", required=True, help="Mandatory audit reason for rollback.")
+    p_rb.add_argument("--actor", default="cli_operator", help="Audit actor ID.")
+    p_rb.add_argument("--agent-dir", default=None, help="Optional agent directory override.")
+    p_rb.set_defaults(func=cmd_rollback)
 
     return parser
 

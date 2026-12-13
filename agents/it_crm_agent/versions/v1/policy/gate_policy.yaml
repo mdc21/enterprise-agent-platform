@@ -1,0 +1,12 @@
+min_reward_gain: 0.03
+aa_noise_multiplier_k: 2.0
+max_verifier_regression_tol: 0.02
+max_latency_increase_pct: 0.15
+max_cost_increase_pct: 0.15
+min_tasks: 15
+max_invalid_trial_rate: 0.05
+max_activation_shift: 0.15
+bootstrap_resamples: 2000
+bootstrap_confidence: 0.90
+regression_reward_threshold: 0.70
+calibration_sample_rate: 0.10

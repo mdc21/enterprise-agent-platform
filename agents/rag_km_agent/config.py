@@ -9,10 +9,12 @@ from pydantic import BaseModel, Field
 
 from eval_framework.auth import validate_version_id
 from eval_framework.schemas import AgentBundle
+from eval_framework.version_registry import VersionRegistry
 
 AGENT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CORPUS_DIR = AGENT_ROOT / "corpus"
 DEFAULT_VERSIONS_DIR = AGENT_ROOT / "versions"
+DEFAULT_CANDIDATES_DIR = AGENT_ROOT / "candidates"
 DEFAULT_DATASETS_DIR = AGENT_ROOT / "datasets"
 DEFAULT_PERSIST_DIR = AGENT_ROOT / ".chroma_db"
 
@@ -89,12 +91,16 @@ def parse_rag_domain_config(bundle: AgentBundle) -> RAGDomainConfig:
 
 
 def load_agent_bundle(
-    version: str = "v1",
+    version: str = "active",
     versions_dir: Path | None = None,
 ) -> AgentBundle:
-    """Load an immutable canonical AgentBundle from versions/<version>/ (strict ^v\\d+$ check)."""
-    validated_version = validate_version_id(version)
+    """Load an immutable canonical AgentBundle (resolves `active.yaml` when version='active')."""
     base_dir = (versions_dir or DEFAULT_VERSIONS_DIR).resolve()
+    if version.strip().lower() == "active":
+        registry = VersionRegistry(base_dir.parent)
+        validated_version = registry.resolve_active_version()
+    else:
+        validated_version = validate_version_id(version)
     bundle_dir = (base_dir / validated_version).resolve()
     if bundle_dir.parent != base_dir:
         raise ValueError(f"Version path traversal blocked: '{version}'")
