@@ -22,6 +22,9 @@ prompt_max_tokens: 2000
 regression_reward_threshold: 0.70
 promotion_min_reward_gain: 0.03
 calibration_sample_rate: 0.10
+fallback_message: >-
+  I could not verify a policy-compliant, fully grounded answer within safety thresholds.
+  Please consult the relevant corporate policy owner or rephrase your question.
 tool_schemas:
   search_knowledge_base:
     description: >-

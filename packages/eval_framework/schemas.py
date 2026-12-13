@@ -97,6 +97,10 @@ class AgentManifest(BaseModel):
     regression_reward_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
     promotion_min_reward_gain: float = Field(default=0.03, ge=0.0, le=1.0)
     calibration_sample_rate: float = Field(default=0.10, ge=0.0, le=1.0)
+    fallback_message: str | None = Field(
+        default=None,
+        description="Domain-specific safe fallback message delivered when Hook 2 fails closed.",
+    )
     tool_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
@@ -125,6 +129,10 @@ class GatePolicyConfig(BaseModel):
     bootstrap_confidence: float = Field(default=0.90, ge=0.50, le=0.99)
     regression_reward_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
     calibration_sample_rate: float = Field(default=0.10, ge=0.0, le=1.0)
+    protected_prompt_sections: list[str] = Field(
+        default_factory=list,
+        description="Prompt ## section headings that Fixer edit_prompt_section is forbidden to modify.",
+    )
 
 
 class ProtectedPolicyBundle(BaseModel):
@@ -162,6 +170,23 @@ class AgentBundle(BaseModel):
     def protected_digest(self) -> str:
         """SHA-256 digest of protected policy & evaluator files."""
         return self.protected_policy.compute_digest()
+
+    @property
+    def bundle_digest(self) -> str:
+        """SHA-256 digest over the complete AgentBundle (tunable + protected artifacts)."""
+        canonical = json.dumps(
+            {
+                "manifest": self.manifest.model_dump(mode="json"),
+                "prompts": dict(sorted(self.prompts.items())),
+                "few_shots": [fs.model_dump(mode="json") for fs in self.few_shots],
+                "domain_config": self.domain_config,
+                "protected_digest": self.protected_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
     @classmethod
     def from_dir(cls, bundle_dir: Path | str) -> AgentBundle:
@@ -418,6 +443,12 @@ class EvaluationRecord(BaseModel):
     assurance_level: AssuranceLevel = "full"
     degraded_reasons: list[str] = Field(default_factory=list)
     has_verifier_errors: bool = False
+    # Provenance metadata (Wave 3 Item 11)
+    bundle_digest: str = ""
+    evaluator_digest: str = ""
+    judge_models: list[str] = Field(default_factory=list)
+    judge_prompt_hash: str = ""
+    git_sha: str = ""
 
 
 class HITLApprovalRecord(BaseModel):
@@ -461,7 +492,21 @@ class RegressionCandidate(BaseModel):
     cumulative_reward: float = 0.0
     failure_tags: list[str] = Field(default_factory=list)
     trigger_reason: str = ""
+    review_status: Literal["pending_review", "approved", "rejected"] = "pending_review"
+    reviewed_by: str | None = None
+    reviewed_at: str | None = None
+    review_notes: str = ""
     promoted_to_suite: bool = False
+
+
+class CalibrationReviewEntry(BaseModel):
+    """Single appended human calibration review (enables double-scoring & auditability)."""
+
+    review_id: str = Field(default_factory=lambda: str(uuid4()))
+    reviewer_id: str
+    reviewed_at: str = Field(default_factory=utc_now_iso)
+    human_scores: dict[str, float]
+    reviewer_notes: str = ""
 
 
 class CalibrationAuditItem(BaseModel):
@@ -476,9 +521,20 @@ class CalibrationAuditItem(BaseModel):
     task_input: str
     output: str
     verifier_results: list[VerifierResult] = Field(default_factory=list)
+    reviews: list[CalibrationReviewEntry] = Field(default_factory=list)
     human_scores: dict[str, float] | None = None
     reviewer_notes: str | None = None
     status: Literal["pending", "reviewed"] = "pending"
+
+
+class AuditChainVerification(BaseModel):
+    """Result of cryptographic verification of the hash-chained audit trail."""
+
+    valid: bool
+    db_events: int = 0
+    jsonl_events: int = 0
+    first_invalid_seq: int | None = None
+    errors: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +607,12 @@ class BenchmarkReport(BaseModel):
     agent_id: str
     agent_version: str
     trials_per_task: int
+    bundle_digest: str = ""
     evaluator_digest: str = ""
+    judge_models: list[str] = Field(default_factory=list)
+    judge_prompt_hash: str = ""
+    dataset_hash: str = ""
+    git_sha: str = ""
     timestamp: str = Field(default_factory=utc_now_iso)
     task_stats: list[TaskVarianceStats] = Field(default_factory=list)
     mean_reward: float = 0.0
@@ -585,6 +646,7 @@ class PatchAction(BaseModel):
     target_trace_ids: list[str] = Field(default_factory=list)
     rationale: str = ""
     applied: bool = False
+    requires_human_review: bool = False
     summary: str = ""
 
 
@@ -610,6 +672,7 @@ class PromotionDecision(BaseModel):
     validity_status: ValidityStatus = "valid"
     power_status: PowerStatus = "adequate"
     requires_human_override: bool = False
+    requires_human_review: bool = False
     tampering_detected: bool = False
     baseline_evaluator_digest: str = ""
     candidate_evaluator_digest: str = ""
@@ -633,7 +696,14 @@ class FixerRunReport(BaseModel):
     candidate_version: str
     promoted_version: str | None = None
     candidate_dir: str | None = None
+    baseline_bundle_digest: str = ""
+    candidate_bundle_digest: str = ""
     evaluator_digest: str = ""
+    judge_models: list[str] = Field(default_factory=list)
+    judge_prompt_hash: str = ""
+    train_dataset_hash: str = ""
+    val_dataset_hash: str = ""
+    git_sha: str = ""
     interleaving_seed: int | None = None
     train_baseline: BenchmarkReport
     failure_clusters: list[FailureCluster] = Field(default_factory=list)

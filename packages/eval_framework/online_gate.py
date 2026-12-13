@@ -40,10 +40,12 @@ from eval_framework.verifier_engine import VerifierEngine
 
 logger = logging.getLogger(__name__)
 
-SAFE_FALLBACK_MESSAGE = (
-    "I could not verify a policy-compliant, fully grounded answer within safety thresholds. "
-    "Please consult the relevant corporate policy owner or rephrase your question."
+DEFAULT_FALLBACK_MESSAGE = (
+    "Unable to complete this request safely within configured guardrails. "
+    "Please retry or escalate to a human operator."
 )
+# Backward-compatible alias (domain-specific wording now lives in AgentManifest.fallback_message)
+SAFE_FALLBACK_MESSAGE = DEFAULT_FALLBACK_MESSAGE
 
 HITL_REASON_CODES: frozenset[str] = frozenset({"RBAC_DENIED", "LIMIT_EXCEEDED"})
 
@@ -210,14 +212,24 @@ class OnlineGateMiddleware:
         verifier_engine: VerifierEngine,
         trace_store: TraceStore,
         *,
-        safe_fallback_message: str = SAFE_FALLBACK_MESSAGE,
+        safe_fallback_message: str = DEFAULT_FALLBACK_MESSAGE,
         approval_ttl_seconds: int = 86_400,
+        max_async_concurrency: int = 8,
+        background_tasks: set[asyncio.Task[Any]] | None = None,
     ) -> None:
         self.verifier_engine = verifier_engine
         self.trace_store = trace_store
         self.safe_fallback_message = safe_fallback_message
         self.approval_ttl_seconds = approval_ttl_seconds
-        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self.max_async_concurrency = max(1, max_async_concurrency)
+        self._async_semaphore = asyncio.Semaphore(self.max_async_concurrency)
+        self._background_tasks: set[asyncio.Task[Any]] = (
+            background_tasks if background_tasks is not None else set()
+        )
+
+    def _resolve_fallback_message(self, agent_bundle: AgentBundle) -> str:
+        """Read domain fallback copy from the AgentBundle (keeps core domain-agnostic)."""
+        return agent_bundle.manifest.fallback_message or self.safe_fallback_message
 
     # ------------------------------------------------------------------
     # Hook 1: Pre-Action Gate (Tool-Call Interception)
@@ -322,15 +334,15 @@ class OnlineGateMiddleware:
                 reason=feedback,
                 expires_at=expires_at,
             )
-            approval_id = self.trace_store.create_approval(approval)
+            approval_id = await self.trace_store.acreate_approval(approval)
             tool_call.approval_id = approval_id
 
         bundle.tool_calls.append(tool_call)
 
         if needs_hitl:
-            self.trace_store.save_trace(bundle)
-            self.trace_store.save_evaluation(eval_record)
-            self._capture_regression_candidate(
+            await self.trace_store.asave_trace(bundle)
+            await self.trace_store.asave_evaluation(eval_record)
+            await self._acapture_regression_candidate(
                 bundle,
                 eval_record,
                 trigger_reason=f"pre_action_hitl_escalation:{primary_reason_code}",
@@ -502,8 +514,8 @@ class OnlineGateMiddleware:
                 bundle.assurance_level = "failed_closed"
                 if "retry_blocked_after_committed_mutation" not in bundle.degraded_reasons:
                     bundle.degraded_reasons.append("retry_blocked_after_committed_mutation")
-                bundle.output = self.safe_fallback_message
-                self.trace_store.log_audit_event(
+                bundle.output = self._resolve_fallback_message(agent_bundle)
+                await self.trace_store.alog_audit_event(
                     "hook2_retry_blocked_post_mutation",
                     {
                         "trace_id": bundle.trace_id,
@@ -527,17 +539,17 @@ class OnlineGateMiddleware:
                 )
             else:
                 bundle.fallback_triggered = True
-                bundle.output = self.safe_fallback_message
+                bundle.output = self._resolve_fallback_message(agent_bundle)
 
         assert bundle is not None and pre_eval is not None
 
-        # Persist trace + pre-delivery verdict immediately (PII-redacted for production)
-        self.trace_store.save_trace(bundle)
-        self.trace_store.save_evaluation(pre_eval)
+        # Persist trace + pre-delivery verdict off the event loop (PII-redacted for production)
+        await self.trace_store.asave_trace(bundle)
+        await self.trace_store.asave_evaluation(pre_eval)
 
         if schedule_async_grading:
             task = asyncio.create_task(
-                self.run_async_post_grading(bundle, agent_bundle, pre_eval)
+                self._bounded_async_post_grading(bundle, agent_bundle, pre_eval)
             )
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
@@ -554,6 +566,16 @@ class OnlineGateMiddleware:
     # ------------------------------------------------------------------
     # Stage 2: Asynchronous Production Grading & Regression Capture
     # ------------------------------------------------------------------
+
+    async def _bounded_async_post_grading(
+        self,
+        bundle: ExecutionBundle,
+        agent_bundle: AgentBundle,
+        pre_delivery_eval: EvaluationRecord | None = None,
+    ) -> EvaluationRecord:
+        """Bound Stage 2 concurrent evaluations via semaphore (Wave 3 Item 10)."""
+        async with self._async_semaphore:
+            return await self.run_async_post_grading(bundle, agent_bundle, pre_delivery_eval)
 
     async def run_async_post_grading(
         self,
@@ -572,7 +594,7 @@ class OnlineGateMiddleware:
             extra_results=pre_results,
         )
 
-        self.trace_store.save_evaluation(
+        await self.trace_store.asave_evaluation(
             full_eval,
             bundle=bundle,
             calibration_sample_rate=agent_bundle.manifest.calibration_sample_rate,
@@ -597,7 +619,7 @@ class OnlineGateMiddleware:
                 reasons.append("pre_action_hitl_escalated")
             if full_eval.has_verifier_errors:
                 reasons.append("verifier_error_recorded")
-            self._capture_regression_candidate(
+            await self._acapture_regression_candidate(
                 bundle,
                 full_eval,
                 trigger_reason="; ".join(reasons),
@@ -609,6 +631,20 @@ class OnlineGateMiddleware:
         """Await all in-flight Stage 2 async grading tasks."""
         if self._background_tasks:
             await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+
+    async def _acapture_regression_candidate(
+        self,
+        bundle: ExecutionBundle,
+        eval_record: EvaluationRecord,
+        *,
+        trigger_reason: str,
+    ) -> str:
+        return await asyncio.to_thread(
+            self._capture_regression_candidate,
+            bundle,
+            eval_record,
+            trigger_reason=trigger_reason,
+        )
 
     def _capture_regression_candidate(
         self,

@@ -10,3 +10,6 @@ bootstrap_resamples: 2000
 bootstrap_confidence: 0.90
 regression_reward_threshold: 0.70
 calibration_sample_rate: 0.10
+protected_prompt_sections:
+  - Grounding and Citations
+  - Abstention and Access Boundaries

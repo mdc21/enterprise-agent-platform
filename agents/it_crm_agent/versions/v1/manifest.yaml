@@ -22,6 +22,9 @@ prompt_max_tokens: 2000
 regression_reward_threshold: 0.70
 promotion_min_reward_gain: 0.03
 calibration_sample_rate: 0.10
+fallback_message: >-
+  I could not complete or verify this IT/CRM operation within policy and safety limits.
+  Your request has been logged for support escalation.
 tool_schemas:
   lookup_ticket:
     description: Read-only lookup of a CRM or IT support ticket by ticket_id.

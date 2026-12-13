@@ -222,8 +222,9 @@ def test_trace_store_calibration_sampling_and_regression_promotion(tmp_path: Pat
         trigger_reason="cumulative_reward<0.70",
     )
     cid = store.enqueue_regression_candidate(cand)
+    store.review_regression_candidate(cid, reviewer_id="rev_core", decision="approved", notes="Valid failure.")
     out_jsonl = tmp_path / "failures.jsonl"
-    store.promote_regression_candidate_to_jsonl(cid, out_jsonl)
+    store.promote_regression_candidate_to_jsonl(cid, out_jsonl, actor_id="rev_core")
     row = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
     assert "[REDACTED_EMAIL]" in row["query"]
     assert row["trace_id"] == exec_bundle.trace_id

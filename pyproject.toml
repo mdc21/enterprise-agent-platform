@@ -4,18 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "enterprise-agent-platform"
-version = "0.1.0"
-description = "Enterprise Agent Platform with Reference Enterprise RAG Knowledge Management Agent"
+version = "0.3.5"
+description = "Enterprise Agent Platform with Reference RAG KM & IT/CRM Agents and FastAPI Gateway"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "google-genai>=1.10.0",
+    "eval-framework[gemini]>=0.3.5",
     "chromadb>=0.6.0",
     "rank-bm25>=0.2.2",
-    "pydantic>=2.7.0",
     "python-dotenv>=1.0.1",
-    "PyYAML>=6.0.1",
-    "httpx>=0.27.0",
     "fastapi>=0.115.0",
     "uvicorn>=0.30.0",
     "rich>=13.7.0",
@@ -30,6 +27,7 @@ dev = [
 
 [project.scripts]
 rag-km = "agents.rag_km_agent.cli:main"
+eval-framework = "eval_framework.cli:main"
 
 [tool.setuptools]
 packages = [

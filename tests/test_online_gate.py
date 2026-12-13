@@ -10,7 +10,7 @@ import pytest
 from agents.rag_km_agent.config import load_agent_bundle
 from agents.rag_km_agent.verifiers import build_rag_verifier_registry
 from eval_framework.llm_gateway import LLMGateway
-from eval_framework.online_gate import SAFE_FALLBACK_MESSAGE, OnlineGateMiddleware
+from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.schemas import ExecutionBundle, ToolCallRecord, UserContext
 from eval_framework.trace_store import SQLiteTraceStore
 from eval_framework.verifier_engine import VerifierEngine
@@ -223,7 +223,7 @@ async def test_hook2_exhausted_retries_returns_fallback_and_captures_regression(
 
     assert outcome.retries_used == 1
     assert outcome.fallback_triggered is True
-    assert outcome.delivered_output == SAFE_FALLBACK_MESSAGE
+    assert outcome.delivered_output == bundle.manifest.fallback_message
 
     candidates = store.list_regression_candidates()
     assert len(candidates) == 1

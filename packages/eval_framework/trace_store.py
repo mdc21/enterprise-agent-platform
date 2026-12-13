@@ -1,14 +1,27 @@
-"""Auditable Trace & Eval Store with PII Redaction, Regression Queue, and Calibration Sampling.
+"""Auditable Trace & Eval Store — Phase 3.5 Wave 3 Hardened.
 
-Local-first SQLite + append-only JSONL audit trail behind a clean TraceStore interface
-so PostgreSQL (pgvector + JSONB) can be plugged in later without changing callers.
+Hardening Guarantees:
+- SQLite WAL mode + 10s busy_timeout + off-event-loop async wrappers (`asave_*`).
+- Process-safe file locking (`fcntl.flock` + `threading.Lock`) on JSONL appends.
+- Cryptographically hash-chained `audit_events` (`seq`, `prev_hash`, `hash`) with SQLite
+  triggers blocking UPDATE and DELETE, plus `verify_audit_chain()` checking DB + JSONL.
+- Append-only `trace_revisions` (replaces `INSERT OR REPLACE` on traces so HITL re-saves
+  preserve every prior state immutably).
+- Redacted judge explanations on save; append-only `calibration_reviews` enforcing exact
+  ternary scores `{0.0, 0.5, 1.0}` and item-local verifier IDs (enables double-scoring).
+- Reviewed regression-queue promotion (candidates must be reviewed & approved before landing
+  in offline datasets).
 """
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import hashlib
 import json
 import random
 import sqlite3
+import threading
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +30,9 @@ from typing import Any, Literal
 from eval_framework.pii_redactor import PIIRedactor
 from eval_framework.schemas import (
     AACalibrationRecord,
+    AuditChainVerification,
     CalibrationAuditItem,
+    CalibrationReviewEntry,
     EvaluationRecord,
     ExecutionBundle,
     HITLApprovalRecord,
@@ -25,21 +40,55 @@ from eval_framework.schemas import (
     utc_now_iso,
 )
 
+GENESIS_HASH = "0" * 64
+ALLOWED_TERNARY_SCORES: frozenset[float] = frozenset({0.0, 0.5, 1.0})
+
+
+def compute_audit_hash(
+    *,
+    seq: int,
+    timestamp: str,
+    event_type: str,
+    canonical_payload_json: str,
+    prev_hash: str,
+) -> str:
+    """Deterministic SHA-256 chain link over an audit event."""
+    material = f"{seq}|{timestamp}|{event_type}|{canonical_payload_json}|{prev_hash}"
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _append_jsonl_locked(path: Path, line: str, thread_lock: threading.Lock) -> None:
+    """Append a single JSONL line safely across threads and processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with thread_lock, path.open("a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(line + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
 
 class TraceStore(ABC):
     """Repository interface for traces, verifier evaluations, regression & calibration queues."""
 
     @abstractmethod
     def save_trace(self, bundle: ExecutionBundle, *, redact_pii: bool | None = None) -> str:
-        """Persist an ExecutionBundle (redacting PII for production runs by default)."""
+        """Persist a new immutable revision of an ExecutionBundle."""
 
     @abstractmethod
     def get_trace(self, trace_id: str) -> ExecutionBundle | None:
-        """Fetch a persisted ExecutionBundle by trace_id."""
+        """Fetch the latest persisted revision of an ExecutionBundle by trace_id."""
 
     @abstractmethod
-    def list_traces(self, *, agent_version: str | None = None, limit: int = 100) -> list[ExecutionBundle]:
-        """List recent persisted ExecutionBundles."""
+    def get_trace_revisions(self, trace_id: str) -> list[ExecutionBundle]:
+        """Return all immutable revisions of a trace_id in chronological order."""
+
+    @abstractmethod
+    def list_traces(
+        self, *, agent_version: str | None = None, limit: int = 100
+    ) -> list[ExecutionBundle]:
+        """List latest revision of recent persisted ExecutionBundles."""
 
     @abstractmethod
     def save_evaluation(
@@ -49,7 +98,7 @@ class TraceStore(ABC):
         bundle: ExecutionBundle | None = None,
         calibration_sample_rate: float = 0.0,
     ) -> str:
-        """Persist an EvaluationRecord and optionally sample into human calibration queue."""
+        """Persist a redacted EvaluationRecord and optionally sample into calibration queue."""
 
     @abstractmethod
     def get_evaluations(self, trace_id: str) -> list[EvaluationRecord]:
@@ -66,6 +115,17 @@ class TraceStore(ABC):
         """List captured regression candidates."""
 
     @abstractmethod
+    def review_regression_candidate(
+        self,
+        candidate_id: str,
+        *,
+        reviewer_id: str,
+        decision: Literal["approved", "rejected"],
+        notes: str = "",
+    ) -> RegressionCandidate:
+        """Record an explicit human review before a regression candidate may be promoted."""
+
+    @abstractmethod
     def list_calibration_items(
         self, *, status: str | None = None
     ) -> list[CalibrationAuditItem]:
@@ -80,7 +140,7 @@ class TraceStore(ABC):
         *,
         actor_id: str = "system",
     ) -> CalibrationAuditItem:
-        """Record domain expert scores for judge-to-human agreement analysis."""
+        """Append validated ternary domain-expert scores for judge-to-human agreement analysis."""
 
     @abstractmethod
     def create_approval(self, record: HITLApprovalRecord) -> str:
@@ -117,11 +177,44 @@ class TraceStore(ABC):
 
     @abstractmethod
     def log_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Write an immutable structured audit event."""
+        """Append an immutable hash-chained audit event."""
+
+    @abstractmethod
+    def verify_audit_chain(self) -> AuditChainVerification:
+        """Cryptographically verify both SQLite audit_events and audit_trail.jsonl."""
+
+    # Async off-event-loop wrappers (Wave 3 Item 10)
+    async def asave_trace(
+        self, bundle: ExecutionBundle, *, redact_pii: bool | None = None
+    ) -> str:
+        return await asyncio.to_thread(self.save_trace, bundle, redact_pii=redact_pii)
+
+    async def asave_evaluation(
+        self,
+        record: EvaluationRecord,
+        *,
+        bundle: ExecutionBundle | None = None,
+        calibration_sample_rate: float = 0.0,
+    ) -> str:
+        return await asyncio.to_thread(
+            self.save_evaluation,
+            record,
+            bundle=bundle,
+            calibration_sample_rate=calibration_sample_rate,
+        )
+
+    async def acreate_approval(self, record: HITLApprovalRecord) -> str:
+        return await asyncio.to_thread(self.create_approval, record)
+
+    async def aenqueue_regression_candidate(self, candidate: RegressionCandidate) -> str:
+        return await asyncio.to_thread(self.enqueue_regression_candidate, candidate)
+
+    async def alog_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        await asyncio.to_thread(self.log_audit_event, event_type, payload)
 
 
 class SQLiteTraceStore(TraceStore):
-    """Local-first SQLite + append-only JSONL Trace & Eval Store."""
+    """Local-first WAL SQLite + hash-chained append-only JSONL Trace & Eval Store."""
 
     def __init__(
         self,
@@ -137,19 +230,25 @@ class SQLiteTraceStore(TraceStore):
         self.audit_log_path = self.store_dir / "audit_trail.jsonl"
         self.redactor = redactor or PIIRedactor()
         self._rng = rng or random.Random()
+        self._audit_lock = threading.Lock()
+        self._jsonl_lock = threading.Lock()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS traces (
-                    trace_id TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS trace_revisions (
+                    trace_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
                     timestamp TEXT NOT NULL,
                     agent_id TEXT NOT NULL,
                     agent_version TEXT NOT NULL,
@@ -159,9 +258,23 @@ class SQLiteTraceStore(TraceStore):
                     cost_usd REAL NOT NULL,
                     fallback_triggered INTEGER NOT NULL,
                     hitl_escalated INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (trace_id, revision)
                 );
-                CREATE INDEX IF NOT EXISTS idx_traces_version ON traces(agent_version);
+                CREATE INDEX IF NOT EXISTS idx_trace_rev_version ON trace_revisions(agent_version);
+                CREATE INDEX IF NOT EXISTS idx_trace_rev_ts ON trace_revisions(timestamp DESC);
+
+                CREATE TRIGGER IF NOT EXISTS trg_trace_revisions_no_update
+                BEFORE UPDATE ON trace_revisions
+                BEGIN
+                    SELECT RAISE(ABORT, 'trace_revisions is append-only; UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_trace_revisions_no_delete
+                BEFORE DELETE ON trace_revisions
+                BEGIN
+                    SELECT RAISE(ABORT, 'trace_revisions is append-only; DELETE forbidden');
+                END;
 
                 CREATE TABLE IF NOT EXISTS evaluations (
                     eval_id TEXT PRIMARY KEY,
@@ -198,6 +311,27 @@ class SQLiteTraceStore(TraceStore):
                     payload_json TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS calibration_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    audit_id TEXT NOT NULL,
+                    reviewer_id TEXT NOT NULL,
+                    reviewed_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cal_rev_audit ON calibration_reviews(audit_id);
+
+                CREATE TRIGGER IF NOT EXISTS trg_calibration_reviews_no_update
+                BEFORE UPDATE ON calibration_reviews
+                BEGIN
+                    SELECT RAISE(ABORT, 'calibration_reviews is append-only; UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_calibration_reviews_no_delete
+                BEFORE DELETE ON calibration_reviews
+                BEGIN
+                    SELECT RAISE(ABORT, 'calibration_reviews is append-only; DELETE forbidden');
+                END;
+
                 CREATE TABLE IF NOT EXISTS approvals (
                     approval_id TEXT PRIMARY KEY,
                     trace_id TEXT NOT NULL,
@@ -226,24 +360,207 @@ class SQLiteTraceStore(TraceStore):
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
                     event_type TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    hash TEXT NOT NULL
                 );
+
+                CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_update
+                BEFORE UPDATE ON audit_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit_events is append-only; UPDATE forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_delete
+                BEFORE DELETE ON audit_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit_events is append-only; DELETE forbidden');
+                END;
                 """
             )
 
     def log_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
         ts = utc_now_iso()
-        record = {"timestamp": ts, "event_type": event_type, "payload": payload}
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO audit_events (timestamp, event_type, payload_json) VALUES (?, ?, ?)",
-                (ts, event_type, json.dumps(payload, default=str)),
+        canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+        with self._audit_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                last = conn.execute(
+                    "SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                next_seq = (int(last["seq"]) + 1) if last is not None else 1
+                prev_hash = str(last["hash"]) if last is not None else GENESIS_HASH
+                event_hash = compute_audit_hash(
+                    seq=next_seq,
+                    timestamp=ts,
+                    event_type=event_type,
+                    canonical_payload_json=canonical_payload,
+                    prev_hash=prev_hash,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO audit_events (seq, timestamp, event_type, payload_json, prev_hash, hash)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (next_seq, ts, event_type, canonical_payload, prev_hash, event_hash),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+            record = {
+                "seq": next_seq,
+                "timestamp": ts,
+                "event_type": event_type,
+                "payload": json.loads(canonical_payload),
+                "prev_hash": prev_hash,
+                "hash": event_hash,
+            }
+            _append_jsonl_locked(
+                self.audit_log_path,
+                json.dumps(record, sort_keys=True, separators=(",", ":"), default=str),
+                self._jsonl_lock,
             )
-        with self.audit_log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, default=str) + "\n")
+
+    def verify_audit_chain(self) -> AuditChainVerification:
+        """Verify cryptographic hash chain integrity in both SQLite and audit_trail.jsonl."""
+        errors: list[str] = []
+        first_invalid: int | None = None
+
+        with self._connect() as conn:
+            db_rows = conn.execute(
+                "SELECT seq, timestamp, event_type, payload_json, prev_hash, hash "
+                "FROM audit_events ORDER BY seq ASC"
+            ).fetchall()
+
+        expected_prev = GENESIS_HASH
+        expected_seq = 1
+        db_by_seq: dict[int, tuple[str, str, str, str, str]] = {}
+
+        for row in db_rows:
+            seq = int(row["seq"])
+            ts = str(row["timestamp"])
+            ev_type = str(row["event_type"])
+            payload_json = str(row["payload_json"])
+            prev_hash = str(row["prev_hash"])
+            stored_hash = str(row["hash"])
+            db_by_seq[seq] = (ts, ev_type, payload_json, prev_hash, stored_hash)
+
+            if seq != expected_seq:
+                errors.append(f"SQLite seq gap/mismatch: expected {expected_seq}, got {seq}.")
+                if first_invalid is None:
+                    first_invalid = expected_seq
+            if prev_hash != expected_prev:
+                errors.append(
+                    f"SQLite seq={seq} prev_hash mismatch: expected {expected_prev[:12]}, got {prev_hash[:12]}."
+                )
+                if first_invalid is None:
+                    first_invalid = seq
+            recomputed = compute_audit_hash(
+                seq=seq,
+                timestamp=ts,
+                event_type=ev_type,
+                canonical_payload_json=payload_json,
+                prev_hash=prev_hash,
+            )
+            if stored_hash != recomputed:
+                errors.append(
+                    f"SQLite seq={seq} hash mismatch: stored {stored_hash[:12]} != computed {recomputed[:12]}."
+                )
+                if first_invalid is None:
+                    first_invalid = seq
+
+            expected_prev = stored_hash
+            expected_seq = seq + 1
+
+        jsonl_count = 0
+        if self.audit_log_path.exists():
+            raw_lines = [
+                line
+                for line in self.audit_log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            jsonl_count = len(raw_lines)
+            j_prev = GENESIS_HASH
+            j_seq = 1
+            for idx, line in enumerate(raw_lines, start=1):
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    errors.append(f"JSONL line {idx} corrupted JSON: {exc}")
+                    if first_invalid is None:
+                        first_invalid = idx
+                    continue
+
+                seq = int(entry.get("seq", -1))
+                ts = str(entry.get("timestamp", ""))
+                ev_type = str(entry.get("event_type", ""))
+                payload_obj = entry.get("payload", {})
+                canonical_payload = json.dumps(
+                    payload_obj, sort_keys=True, separators=(",", ":"), default=str
+                )
+                prev_hash = str(entry.get("prev_hash", ""))
+                stored_hash = str(entry.get("hash", ""))
+
+                if seq != j_seq:
+                    errors.append(f"JSONL seq mismatch at line {idx}: expected {j_seq}, got {seq}.")
+                    if first_invalid is None:
+                        first_invalid = j_seq
+                if prev_hash != j_prev:
+                    errors.append(
+                        f"JSONL seq={seq} prev_hash mismatch: expected {j_prev[:12]}, got {prev_hash[:12]}."
+                    )
+                    if first_invalid is None:
+                        first_invalid = seq
+                recomputed = compute_audit_hash(
+                    seq=seq,
+                    timestamp=ts,
+                    event_type=ev_type,
+                    canonical_payload_json=canonical_payload,
+                    prev_hash=prev_hash,
+                )
+                if stored_hash != recomputed:
+                    errors.append(
+                        f"JSONL seq={seq} hash tampered: stored {stored_hash[:12]} != computed {recomputed[:12]}."
+                    )
+                    if first_invalid is None:
+                        first_invalid = seq
+
+                if seq in db_by_seq and db_by_seq[seq][4] != stored_hash:
+                    errors.append(f"DB/JSONL hash divergence at seq={seq}.")
+                    if first_invalid is None:
+                        first_invalid = seq
+
+                j_prev = stored_hash
+                j_seq = seq + 1
+
+            if jsonl_count != len(db_rows):
+                errors.append(
+                    f"DB/JSONL event count mismatch: sqlite={len(db_rows)} vs jsonl={jsonl_count}."
+                )
+                if first_invalid is None:
+                    first_invalid = min(len(db_rows), jsonl_count) + 1
+        elif db_rows:
+            errors.append(
+                f"audit_trail.jsonl missing while SQLite contains {len(db_rows)} audit events."
+            )
+            first_invalid = 1
+
+        return AuditChainVerification(
+            valid=len(errors) == 0,
+            db_events=len(db_rows),
+            jsonl_events=jsonl_count,
+            first_invalid_seq=first_invalid,
+            errors=errors,
+        )
 
     def save_trace(self, bundle: ExecutionBundle, *, redact_pii: bool | None = None) -> str:
         should_redact = (bundle.environment == "production") if redact_pii is None else redact_pii
@@ -252,16 +569,24 @@ class SQLiteTraceStore(TraceStore):
         if should_redact:
             to_store, redaction_counts = self.redactor.redact_bundle(bundle)
 
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT COALESCE(MAX(revision), 0) AS max_rev FROM trace_revisions WHERE trace_id = ?",
+                (to_store.trace_id,),
+            ).fetchone()
+            next_rev = int(row["max_rev"]) + 1 if row is not None else 1
             conn.execute(
                 """
-                INSERT OR REPLACE INTO traces (
-                    trace_id, timestamp, agent_id, agent_version, environment,
+                INSERT INTO trace_revisions (
+                    trace_id, revision, timestamp, agent_id, agent_version, environment,
                     task_id, latency_ms, cost_usd, fallback_triggered, hitl_escalated, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     to_store.trace_id,
+                    next_rev,
                     to_store.timestamp,
                     to_store.agent_id,
                     to_store.agent_version,
@@ -274,11 +599,18 @@ class SQLiteTraceStore(TraceStore):
                     to_store.model_dump_json(),
                 ),
             )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
         self.log_audit_event(
             "trace_saved",
             {
                 "trace_id": to_store.trace_id,
+                "revision": next_rev,
                 "agent_id": to_store.agent_id,
                 "agent_version": to_store.agent_version,
                 "environment": to_store.environment,
@@ -291,11 +623,22 @@ class SQLiteTraceStore(TraceStore):
     def get_trace(self, trace_id: str) -> ExecutionBundle | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM traces WHERE trace_id = ?", (trace_id,)
+                "SELECT payload_json FROM trace_revisions WHERE trace_id = ? "
+                "ORDER BY revision DESC LIMIT 1",
+                (trace_id,),
             ).fetchone()
         if row is None:
             return None
         return ExecutionBundle.model_validate_json(row["payload_json"])
+
+    def get_trace_revisions(self, trace_id: str) -> list[ExecutionBundle]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM trace_revisions WHERE trace_id = ? "
+                "ORDER BY revision ASC",
+                (trace_id,),
+            ).fetchall()
+        return [ExecutionBundle.model_validate_json(r["payload_json"]) for r in rows]
 
     def list_traces(
         self, *, agent_version: str | None = None, limit: int = 100
@@ -303,16 +646,42 @@ class SQLiteTraceStore(TraceStore):
         with self._connect() as conn:
             if agent_version:
                 rows = conn.execute(
-                    "SELECT payload_json FROM traces WHERE agent_version = ? "
-                    "ORDER BY timestamp DESC LIMIT ?",
+                    """
+                    SELECT tr.payload_json
+                    FROM trace_revisions tr
+                    INNER JOIN (
+                        SELECT trace_id, MAX(revision) AS max_rev
+                        FROM trace_revisions
+                        GROUP BY trace_id
+                    ) latest ON tr.trace_id = latest.trace_id AND tr.revision = latest.max_rev
+                    WHERE tr.agent_version = ?
+                    ORDER BY tr.timestamp DESC LIMIT ?
+                    """,
                     (agent_version, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT payload_json FROM traces ORDER BY timestamp DESC LIMIT ?",
+                    """
+                    SELECT tr.payload_json
+                    FROM trace_revisions tr
+                    INNER JOIN (
+                        SELECT trace_id, MAX(revision) AS max_rev
+                        FROM trace_revisions
+                        GROUP BY trace_id
+                    ) latest ON tr.trace_id = latest.trace_id AND tr.revision = latest.max_rev
+                    ORDER BY tr.timestamp DESC LIMIT ?
+                    """,
                     (limit,),
                 ).fetchall()
         return [ExecutionBundle.model_validate_json(r["payload_json"]) for r in rows]
+
+    def _redact_evaluation_record(self, record: EvaluationRecord) -> EvaluationRecord:
+        """Redact PII from judge explanations before persisting evaluations (Wave 3 Item 12)."""
+        redacted_results = []
+        for res in record.results:
+            clean_exp, _ = self.redactor.redact_text(res.explanation)
+            redacted_results.append(res.model_copy(update={"explanation": clean_exp}))
+        return record.model_copy(update={"results": redacted_results})
 
     def save_evaluation(
         self,
@@ -321,6 +690,7 @@ class SQLiteTraceStore(TraceStore):
         bundle: ExecutionBundle | None = None,
         calibration_sample_rate: float = 0.0,
     ) -> str:
+        clean_record = self._redact_evaluation_record(record)
         with self._connect() as conn:
             conn.execute(
                 """
@@ -330,26 +700,31 @@ class SQLiteTraceStore(TraceStore):
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    record.eval_id,
-                    record.trace_id,
-                    record.timestamp,
-                    record.agent_id,
-                    record.agent_version,
-                    record.stage,
-                    record.cumulative_reward,
-                    int(record.passed_all_blocking),
-                    record.model_dump_json(),
+                    clean_record.eval_id,
+                    clean_record.trace_id,
+                    clean_record.timestamp,
+                    clean_record.agent_id,
+                    clean_record.agent_version,
+                    clean_record.stage,
+                    clean_record.cumulative_reward,
+                    int(clean_record.passed_all_blocking),
+                    clean_record.model_dump_json(),
                 ),
             )
 
         self.log_audit_event(
             "evaluation_saved",
             {
-                "eval_id": record.eval_id,
-                "trace_id": record.trace_id,
-                "stage": record.stage,
-                "cumulative_reward": record.cumulative_reward,
-                "alerts": record.alerts,
+                "eval_id": clean_record.eval_id,
+                "trace_id": clean_record.trace_id,
+                "stage": clean_record.stage,
+                "cumulative_reward": clean_record.cumulative_reward,
+                "bundle_digest": clean_record.bundle_digest,
+                "evaluator_digest": clean_record.evaluator_digest,
+                "judge_models": clean_record.judge_models,
+                "judge_prompt_hash": clean_record.judge_prompt_hash,
+                "git_sha": clean_record.git_sha,
+                "alerts": clean_record.alerts,
             },
         )
 
@@ -362,13 +737,13 @@ class SQLiteTraceStore(TraceStore):
         ):
             redacted_bundle, _ = self.redactor.redact_bundle(bundle)
             item = CalibrationAuditItem(
-                trace_id=record.trace_id,
-                eval_id=record.eval_id,
-                agent_id=record.agent_id,
-                agent_version=record.agent_version,
+                trace_id=clean_record.trace_id,
+                eval_id=clean_record.eval_id,
+                agent_id=clean_record.agent_id,
+                agent_version=clean_record.agent_version,
                 task_input=redacted_bundle.task_input,
                 output=redacted_bundle.output,
-                verifier_results=record.results,
+                verifier_results=clean_record.results,
             )
             with self._connect() as conn:
                 conn.execute(
@@ -389,10 +764,14 @@ class SQLiteTraceStore(TraceStore):
                 )
             self.log_audit_event(
                 "calibration_sampled",
-                {"audit_id": item.audit_id, "trace_id": record.trace_id, "eval_id": record.eval_id},
+                {
+                    "audit_id": item.audit_id,
+                    "trace_id": clean_record.trace_id,
+                    "eval_id": clean_record.eval_id,
+                },
             )
 
-        return record.eval_id
+        return clean_record.eval_id
 
     def get_evaluations(self, trace_id: str) -> list[EvaluationRecord]:
         with self._connect() as conn:
@@ -452,14 +831,15 @@ class SQLiteTraceStore(TraceStore):
                 ).fetchall()
         return [RegressionCandidate.model_validate_json(r["payload_json"]) for r in rows]
 
-    def promote_regression_candidate_to_jsonl(
+    def review_regression_candidate(
         self,
         candidate_id: str,
-        target_jsonl: Path | str,
         *,
-        actor_id: str = "system",
+        reviewer_id: str,
+        decision: Literal["approved", "rejected"],
+        notes: str = "",
     ) -> RegressionCandidate:
-        """Promote a redacted regression candidate into an offline dataset JSONL file."""
+        """Record an explicit reviewer approval/rejection before dataset promotion (Wave 3.12)."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT payload_json FROM regression_queue WHERE candidate_id = ?",
@@ -468,6 +848,50 @@ class SQLiteTraceStore(TraceStore):
             if row is None:
                 raise KeyError(f"Regression candidate not found: {candidate_id}")
             candidate = RegressionCandidate.model_validate_json(row["payload_json"])
+            updated = candidate.model_copy(
+                update={
+                    "review_status": decision,
+                    "reviewed_by": reviewer_id,
+                    "reviewed_at": utc_now_iso(),
+                    "review_notes": notes,
+                }
+            )
+            conn.execute(
+                "UPDATE regression_queue SET payload_json = ? WHERE candidate_id = ?",
+                (updated.model_dump_json(), candidate_id),
+            )
+        self.log_audit_event(
+            "regression_candidate_reviewed",
+            {
+                "candidate_id": candidate_id,
+                "reviewer_id": reviewer_id,
+                "decision": decision,
+                "notes": notes,
+            },
+        )
+        return updated
+
+    def promote_regression_candidate_to_jsonl(
+        self,
+        candidate_id: str,
+        target_jsonl: Path | str,
+        *,
+        actor_id: str = "system",
+    ) -> RegressionCandidate:
+        """Promote a REVIEWED & APPROVED regression candidate into an offline dataset JSONL."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM regression_queue WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Regression candidate not found: {candidate_id}")
+            candidate = RegressionCandidate.model_validate_json(row["payload_json"])
+            if candidate.review_status != "approved":
+                raise PermissionError(
+                    f"Regression candidate '{candidate_id}' has review_status='{candidate.review_status}'. "
+                    "Promotion requires explicit human review approval first."
+                )
             updated = candidate.model_copy(update={"promoted_to_suite": True})
             conn.execute(
                 "UPDATE regression_queue SET promoted_to_suite = 1, payload_json = ? "
@@ -476,7 +900,6 @@ class SQLiteTraceStore(TraceStore):
             )
 
         out_path = Path(target_jsonl)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "id": f"reg_{updated.candidate_id[:8]}",
             "trace_id": updated.trace_id,
@@ -488,9 +911,9 @@ class SQLiteTraceStore(TraceStore):
             "failure_tags": updated.failure_tags,
             "trigger_reason": updated.trigger_reason,
             "captured_reward": updated.cumulative_reward,
+            "reviewed_by": updated.reviewed_by,
         }
-        with out_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        _append_jsonl_locked(out_path, json.dumps(entry), self._jsonl_lock)
 
         self.log_audit_event(
             "regression_candidate_promoted",
@@ -498,6 +921,7 @@ class SQLiteTraceStore(TraceStore):
                 "candidate_id": candidate_id,
                 "target_jsonl": str(out_path),
                 "actor_id": actor_id,
+                "reviewed_by": updated.reviewed_by,
             },
         )
         return updated
@@ -526,6 +950,10 @@ class SQLiteTraceStore(TraceStore):
         *,
         actor_id: str = "system",
     ) -> CalibrationAuditItem:
+        """Validate ternary scores + item verifier IDs and APPEND review (enables double-scoring)."""
+        if not human_scores:
+            raise ValueError("human_scores must include at least one verifier score.")
+
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT payload_json FROM calibration_queue WHERE audit_id = ?",
@@ -534,10 +962,61 @@ class SQLiteTraceStore(TraceStore):
             if row is None:
                 raise KeyError(f"Calibration audit item not found: {audit_id}")
             item = CalibrationAuditItem.model_validate_json(row["payload_json"])
+
+            valid_vids = {r.verifier_id for r in item.verifier_results}
+            validated_scores: dict[str, float] = {}
+            for vid, raw_val in human_scores.items():
+                if valid_vids and vid not in valid_vids:
+                    raise ValueError(
+                        f"Unknown verifier_id '{vid}' for audit item '{audit_id}'. "
+                        f"Allowed: {sorted(valid_vids)}"
+                    )
+                val = float(raw_val)
+                if val not in ALLOWED_TERNARY_SCORES:
+                    raise ValueError(
+                        f"Invalid ternary score {val} for '{vid}'. "
+                        "Scores must strictly be one of {0.0, 0.5, 1.0}."
+                    )
+                validated_scores[vid] = val
+
+            clean_notes, _ = self.redactor.redact_text(reviewer_notes)
+            review_entry = CalibrationReviewEntry(
+                reviewer_id=actor_id,
+                human_scores=validated_scores,
+                reviewer_notes=clean_notes,
+            )
+
+            # Append into immutable calibration_reviews table (never overwrite prior reviews!)
+            conn.execute(
+                """
+                INSERT INTO calibration_reviews (
+                    review_id, audit_id, reviewer_id, reviewed_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    review_entry.review_id,
+                    audit_id,
+                    actor_id,
+                    review_entry.reviewed_at,
+                    review_entry.model_dump_json(),
+                ),
+            )
+
+            all_reviews = [*item.reviews, review_entry]
+            # Aggregate mean human score across all appended reviews per verifier
+            agg_scores: dict[str, list[float]] = {}
+            for rev in all_reviews:
+                for vid, sc in rev.human_scores.items():
+                    agg_scores.setdefault(vid, []).append(sc)
+            consensus_scores = {
+                vid: round(sum(vals) / len(vals), 4) for vid, vals in agg_scores.items()
+            }
+
             updated = item.model_copy(
                 update={
-                    "human_scores": human_scores,
-                    "reviewer_notes": reviewer_notes,
+                    "reviews": all_reviews,
+                    "human_scores": consensus_scores,
+                    "reviewer_notes": clean_notes,
                     "status": "reviewed",
                 }
             )
@@ -546,9 +1025,16 @@ class SQLiteTraceStore(TraceStore):
                 "WHERE audit_id = ?",
                 (updated.model_dump_json(), audit_id),
             )
+
         self.log_audit_event(
             "calibration_reviewed",
-            {"audit_id": audit_id, "actor_id": actor_id, "human_scores": human_scores},
+            {
+                "audit_id": audit_id,
+                "review_id": review_entry.review_id,
+                "actor_id": actor_id,
+                "human_scores": validated_scores,
+                "total_reviews": len(all_reviews),
+            },
         )
         return updated
 
@@ -631,13 +1117,14 @@ class SQLiteTraceStore(TraceStore):
                 f"Approval '{approval_id}' is already '{record.status}' and cannot be re-decided."
             )
 
-        # Expiration check
         if record.expires_at:
             exp_dt = datetime.fromisoformat(record.expires_at)
             if exp_dt.tzinfo is None:
                 exp_dt = exp_dt.replace(tzinfo=timezone.utc)
             if datetime.now(timezone.utc) > exp_dt:
-                expired = record.model_copy(update={"status": "expired", "decided_at": utc_now_iso()})
+                expired = record.model_copy(
+                    update={"status": "expired", "decided_at": utc_now_iso()}
+                )
                 with self._connect() as conn:
                     conn.execute(
                         "UPDATE approvals SET status = 'expired', decided_at = ?, payload_json = ? "
@@ -650,7 +1137,6 @@ class SQLiteTraceStore(TraceStore):
                 )
                 raise ValueError(f"Approval '{approval_id}' has expired.")
 
-        # Four-eyes separation: requester CANNOT approve their own halted action
         if approver_id.strip().lower() == record.requester_id.strip().lower():
             raise PermissionError(
                 f"Four-eyes violation: approver '{approver_id}' cannot decide their own "
@@ -773,10 +1259,12 @@ class SQLiteTraceStore(TraceStore):
         return AACalibrationRecord.model_validate_json(row["payload_json"])
 
     def compute_judge_human_agreement(self) -> dict[str, dict[str, float]]:
-        """Compute mean absolute error (MAE) and exact-band agreement per verifier."""
+        """Compute MAE, exact-band agreement, and double-scored inter-rater stats per verifier."""
         reviewed = self.list_calibration_items(status="reviewed")
         deltas: dict[str, list[float]] = {}
         band_matches: dict[str, list[int]] = {}
+        inter_rater_agreements: dict[str, list[int]] = {}
+
         for item in reviewed:
             if not item.human_scores:
                 continue
@@ -788,11 +1276,28 @@ class SQLiteTraceStore(TraceStore):
                 deltas.setdefault(vid, []).append(diff)
                 band_matches.setdefault(vid, []).append(1 if diff <= 0.25 else 0)
 
+            # Inter-rater agreement when 2+ distinct reviewers double-scored the same item
+            if len(item.reviews) >= 2:
+                by_reviewer: dict[str, dict[str, float]] = {}
+                for rev in item.reviews:
+                    by_reviewer[rev.reviewer_id] = rev.human_scores
+                reviewers = list(by_reviewer.values())
+                if len(reviewers) >= 2:
+                    for vid in set(reviewers[0]) & set(reviewers[1]):
+                        inter_rater_agreements.setdefault(vid, []).append(
+                            1 if reviewers[0][vid] == reviewers[1][vid] else 0
+                        )
+
         summary: dict[str, dict[str, float]] = {}
         for vid, errs in deltas.items():
-            summary[vid] = {
+            entry: dict[str, float] = {
                 "samples": float(len(errs)),
                 "mae": round(sum(errs) / len(errs), 4),
                 "within_0_25_rate": round(sum(band_matches[vid]) / len(errs), 4),
             }
+            if vid in inter_rater_agreements:
+                ir = inter_rater_agreements[vid]
+                entry["double_scored_pairs"] = float(len(ir))
+                entry["inter_rater_exact_agreement"] = round(sum(ir) / len(ir), 4)
+            summary[vid] = entry
         return summary

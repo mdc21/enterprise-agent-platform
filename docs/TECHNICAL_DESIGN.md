@@ -1,6 +1,6 @@
 # Technical Design & Architecture: Enterprise Self-Healing Agentic Platform
 
-> **Scope:** As-built technical design, module contracts, data flow, tech stack, exact runtime versions, model routing, and dependencies as of commit `7588a24`.
+> **Scope:** As-built technical design, module contracts, data flow, tech stack, exact runtime versions, model routing, and dependencies as of **Phase 3.5 Wave 3 (Hardened)**.
 
 ---
 
@@ -61,16 +61,23 @@ enterprise-agent-platform/
 │   ├── TECHNICAL_DESIGN.md                # This document
 │   └── IMPLEMENTATION_SUMMARY.md          # Capabilities proof, live findings & roadmap
 ├── packages/
-│   └── eval_framework/                    # REUSABLE CORE (100% domain-agnostic, zero RAG/CRM imports)
-│       ├── schemas.py                     # Canonical Pydantic v2 models + AgentBundle YAML/JSON I/O
-│       ├── pii_redactor.py                # Deterministic PII scrubbing middleware
-│       ├── trace_store.py                 # TraceStore ABC + SQLiteTraceStore + JSONL audit trail
-│       ├── llm_gateway.py                 # Provider-agnostic LLM router + Cross-Model Isolation check
-│       ├── verifier_engine.py             # Verifier ABC, VerifierRegistry, timeout fail-safe, reward math
-│       ├── online_gate.py                 # Hook 1 (Pre-Action), Hook 2 (Pre-Delivery), Stage 2 Async
-│       ├── fixer_tools.py                 # Core Platform Tools + Domain Plugin registry + token caps
-│       ├── audit.py                       # Unified diff, Git branch creation, audit_report.md renderer
-│       ├── fixer_loop.py                  # N=3 VarianceBenchmarkRunner, FixerOptimizationLoop, Promotion Gate
+│   └── eval_framework/                    # REUSABLE CORE (Standalone package: pyproject.toml, zero RAG/CRM/UI imports)
+│       ├── pyproject.toml                 # Lightweight core deps: pydantic, PyYAML, httpx, cryptography (+ [gemini] extra)
+│       ├── auth.py                        # Verified JWT/OIDC (HS256 + RS256/JWKS) auth & ^v\d+$ version validator
+│       ├── cli.py                         # Core CLI (`eval-framework verify-audit-chain`)
+│       ├── dataset_split.py               # Deterministic SHA-256 stable train/val dataset splitter
+│       ├── provenance.py                  # Bundle/dataset/judge-prompt digests & Git SHA provenance helpers
+│       ├── schemas.py                     # Canonical Pydantic v2 models + tunable/protected AgentBundle YAML/JSON I/O
+│       ├── pii_redactor.py                # Deterministic PII scrubbing middleware (traces & judge explanations)
+│       ├── trace_store.py                 # WAL SQLiteTraceStore + hash-chained audit_events + triggers + trace_revisions
+│       ├── llm_gateway.py                 # Provider-agnostic LLM router + Cross-Model Isolation + Circuit Breaker + Retry-After backoff
+│       ├── verifier_engine.py             # Fail-closed VerifierEngine, explicit on_error/on_timeout, assurance levels
+│       ├── online_gate.py                 # Structural Hook 1 (wrap_tools), HITL approvals, side-effect-safe Hook 2, bounded Stage 2
+│       ├── fixer_tools.py                 # Core Platform Tools + protected prompt-section guard + human-review tagging
+│       ├── statistical_gate.py            # Statistical Gate v2 (paired bootstrap 90% CI, A/A noise floor, 3-outcome verdicts)
+│       ├── version_registry.py            # Immutable versions/, isolated candidates/<run_id>/, active.yaml alias & rollback
+│       ├── audit.py                       # Unified diff, Git branch creation, provenance-stamped audit_report.md renderer
+│       ├── fixer_loop.py                  # Concurrent resumable VarianceBenchmarkRunner + interleaved A/B + FixerOptimizationLoop
 │       └── adapters/base.py               # EnvironmentAdapter ABC (setup, get_tools, capture_state)
 ├── agents/
 │   ├── rag_km_agent/                      # REFERENCE IMPL #1 (Interactive Read-Only RAG Agent)

@@ -9,4 +9,4 @@ history:
   timestamp: '2026-12-13T00:00:00+00:00'
   reason: Initial immutable baseline version v1 with protected policy split.
   source_candidate: null
-  evaluator_digest: 84dd285347ef7647b4e88da4d282c072b060401a3ae8ac13610eeba85038297e
+  evaluator_digest: 968dce656e8941110a401c4344a1511a0c85ed9cd5a279f9801a3fed970bd0d7

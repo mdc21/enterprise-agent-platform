@@ -19,6 +19,11 @@ from abc import ABC, abstractmethod
 from typing import Literal
 
 from eval_framework.llm_gateway import CircuitOpenError, assert_cross_model_isolation
+from eval_framework.provenance import (
+    compute_judge_prompt_hash,
+    get_git_sha,
+    get_judge_models,
+)
 from eval_framework.schemas import (
     AgentBundle,
     AssuranceLevel,
@@ -392,4 +397,9 @@ class VerifierEngine:
             assurance_level=assurance_level,
             degraded_reasons=degraded_reasons,
             has_verifier_errors=has_verifier_errors,
+            bundle_digest=agent_bundle.bundle_digest,
+            evaluator_digest=agent_bundle.protected_digest,
+            judge_models=get_judge_models(agent_bundle),
+            judge_prompt_hash=compute_judge_prompt_hash(agent_bundle),
+            git_sha=get_git_sha(),
         )

@@ -14,9 +14,11 @@ Security & Trust Guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -97,7 +99,7 @@ class RAGChatRequest(BaseModel):
     version: str = "active"
     department: str | None = None
     include_deprecated: bool = False
-    await_async_grading: bool = True
+    await_async_grading: bool = False
 
     @field_validator("version")
     @classmethod
@@ -113,7 +115,7 @@ class ITCRMRunRequest(BaseModel):
     query: str = Field(min_length=1)
     version: str = "active"
     seed_config: dict[str, Any] = Field(default_factory=dict)
-    await_async_grading: bool = True
+    await_async_grading: bool = False
 
     @field_validator("version")
     @classmethod
@@ -126,6 +128,15 @@ class HumanCalibrationReviewRequest(BaseModel):
 
     human_scores: dict[str, float]
     reviewer_notes: str = ""
+
+
+class RegressionReviewRequest(BaseModel):
+    """Explicit reviewer sign-off required before promoting a regression candidate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approved", "rejected"]
+    notes: str = ""
 
 
 class PromoteRegressionRequest(BaseModel):
@@ -203,15 +214,26 @@ def create_app(
     dataset_dirs_override: dict[str, Path] | None = None,
     agent_dirs_override: dict[str, Path] | None = None,
     approval_executor: ApprovalExecutor | None = None,
+    max_async_concurrency: int = 8,
 ) -> FastAPI:
-    """Create a hardened FastAPI app with verified JWT/OIDC auth & HITL approvals."""
+    """Create a hardened FastAPI app with verified JWT/OIDC auth, HITL approvals & graceful drain."""
     load_dotenv()
+
+    stage2_tasks: set[asyncio.Task[Any]] = set()
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        yield
+        if stage2_tasks:
+            await asyncio.gather(*list(stage2_tasks), return_exceptions=True)
 
     app = FastAPI(
         title="Enterprise Self-Healing Agentic Platform Gateway",
         version="0.3.5",
         description="Verified-Auth Online Quality Gates, HITL Approvals, and Auditable Trace Viewer.",
+        lifespan=_lifespan,
     )
+    app.state.stage2_tasks = stage2_tasks
 
     store = trace_store or SQLiteTraceStore(os.getenv("EVAL_STORE_DIR", ".eval_store"))
     gateway = llm_gateway or LLMGateway()
@@ -437,7 +459,12 @@ def create_app(
 
         registry = build_rag_verifier_registry(gateway, bundle)
         engine = VerifierEngine(registry, trace_store=store)
-        gate = OnlineGateMiddleware(engine, store)
+        gate = OnlineGateMiddleware(
+            engine,
+            store,
+            max_async_concurrency=max_async_concurrency,
+            background_tasks=stage2_tasks,
+        )
 
         async def _run_turn(q: str, feedback: str | None, attempt: int):
             return await agent.execute_bundle(
@@ -486,7 +513,12 @@ def create_app(
         u_ctx = principal.to_user_context()
         registry = build_it_crm_verifier_registry(gateway, bundle)
         engine = VerifierEngine(registry, trace_store=store)
-        gate = OnlineGateMiddleware(engine, store)
+        gate = OnlineGateMiddleware(
+            engine,
+            store,
+            max_async_concurrency=max_async_concurrency,
+            background_tasks=stage2_tasks,
+        )
         agent = ITCRMAgent(bundle=bundle, llm_gateway=gateway, online_gate=gate)
 
         async def _run_turn(q: str, feedback: str | None, attempt: int):
@@ -587,6 +619,24 @@ def create_app(
         cands = store.list_regression_candidates(include_promoted=include_promoted)
         return {"candidates": [c.model_dump(mode="json") for c in cands]}
 
+    @app.post("/api/regressions/{candidate_id}/review")
+    async def review_regression(
+        candidate_id: str,
+        req: RegressionReviewRequest,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        try:
+            reviewed = store.review_regression_candidate(
+                candidate_id,
+                reviewer_id=principal.user_id,
+                decision=req.decision,
+                notes=req.notes,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"candidate": reviewed.model_dump(mode="json"), "actor_id": principal.user_id}
+
     @app.post("/api/regressions/{candidate_id}/promote")
     async def promote_regression(
         candidate_id: str,
@@ -607,6 +657,8 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
             "promoted": promoted.model_dump(mode="json"),
             "target_jsonl": str(target),
@@ -642,6 +694,8 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "item": updated.model_dump(mode="json"),
             "agreement": store.compute_judge_human_agreement(),

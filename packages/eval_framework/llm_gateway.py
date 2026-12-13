@@ -13,9 +13,12 @@ Supports `provider/model` routing across:
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import os
+import random
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -28,6 +31,43 @@ class CrossModelIsolationError(ValueError):
 
 class CircuitOpenError(RuntimeError):
     """Raised when a provider's circuit breaker is open due to consecutive upstream failures."""
+
+
+RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+
+class RetryableProviderError(RuntimeError):
+    """Transient upstream provider error (e.g. HTTP 429/503) eligible for backoff retry."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 429,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+
+
+def parse_retry_after(header_value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date) into non-negative seconds."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return None
 
 
 class ProviderCircuitBreaker:
@@ -184,6 +224,10 @@ class LLMGateway:
         mock_handler: MockHandler | None = None,
         timeout_seconds: float = 60.0,
         circuit_breaker: ProviderCircuitBreaker | None = None,
+        max_retries: int = 3,
+        base_backoff_seconds: float = 0.5,
+        max_backoff_seconds: float = 15.0,
+        jitter_ratio: float = 0.25,
     ) -> None:
         self.ollama_base_url = (
             ollama_base_url or os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
@@ -191,6 +235,37 @@ class LLMGateway:
         self._mock_handler = mock_handler
         self.timeout_seconds = timeout_seconds
         self.circuit_breaker = circuit_breaker or ProviderCircuitBreaker()
+        self.max_retries = max_retries
+        self.base_backoff_seconds = base_backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+        self.jitter_ratio = jitter_ratio
+
+    def _compute_retry_delay(
+        self, attempt: int, retry_after_seconds: float | None = None
+    ) -> float:
+        exp_delay = self.base_backoff_seconds * (2**attempt)
+        jitter = random.uniform(0.0, exp_delay * self.jitter_ratio)
+        delay = exp_delay + jitter
+        if retry_after_seconds is not None:
+            delay = max(delay, retry_after_seconds)
+        return min(self.max_backoff_seconds, max(0.0, delay))
+
+    @staticmethod
+    def _extract_retryable(exc: Exception) -> tuple[bool, float | None]:
+        if isinstance(exc, RetryableProviderError):
+            return True, exc.retry_after_seconds
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code
+            if code in RETRYABLE_HTTP_STATUSES:
+                return True, parse_retry_after(exc.response.headers.get("Retry-After"))
+            return False, None
+        if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+            return True, None
+        # Google GenAI SDK errors expose `.code` (e.g. 429/503)
+        code = getattr(exc, "code", None)
+        if isinstance(code, int) and code in RETRYABLE_HTTP_STATUSES:
+            return True, None
+        return False, None
 
     async def acomplete(
         self,
@@ -206,100 +281,108 @@ class LLMGateway:
         provider, model_name = parse_model_spec(model_spec)
         family = extract_model_family(model_spec)
         timeout = timeout_seconds or self.timeout_seconds
-        t0 = time.perf_counter()
+        last_retry_delays: list[float] = []
 
         self.circuit_breaker.before_call(provider)
 
-        if provider == "mock":
-            if self._mock_handler is None:
-                raise RuntimeError(
-                    f"Mock model '{model_spec}' requested but no mock_handler was provided."
-                )
+        for attempt in range(self.max_retries + 1):
+            t0 = time.perf_counter()
             try:
-                res = self._mock_handler(model_spec, system_prompt, user_prompt, json_mode)
-            except Exception:
+                if provider == "mock":
+                    if self._mock_handler is None:
+                        raise RuntimeError(
+                            f"Mock model '{model_spec}' requested but no mock_handler was provided."
+                        )
+                    res = self._mock_handler(model_spec, system_prompt, user_prompt, json_mode)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    if isinstance(res, LLMCallResponse):
+                        result = res
+                    else:
+                        prompt_tok = max(1, (len(system_prompt) + len(user_prompt)) // 4)
+                        comp_tok = max(1, len(res) // 4)
+                        result = LLMCallResponse(
+                            text=res,
+                            model_spec=model_spec,
+                            provider="mock",
+                            model_family=family,
+                            latency_ms=round(elapsed_ms, 2),
+                            prompt_tokens=prompt_tok,
+                            completion_tokens=comp_tok,
+                            total_tokens=prompt_tok + comp_tok,
+                            cost_usd=0.0,
+                        )
+                elif provider == "gemini":
+                    result = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self._call_gemini_sync,
+                            model_spec,
+                            model_name,
+                            family,
+                            system_prompt,
+                            user_prompt,
+                            temperature,
+                            max_output_tokens,
+                            json_mode,
+                        ),
+                        timeout=timeout,
+                    )
+                elif provider == "ollama":
+                    result = await self._call_ollama_async(
+                        model_spec=model_spec,
+                        model_name=model_name,
+                        family=family,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        json_mode=json_mode,
+                        timeout=timeout,
+                    )
+                elif provider in {"groq", "openai", "openrouter"}:
+                    result = await self._call_openai_compat_async(
+                        provider=provider,
+                        model_spec=model_spec,
+                        model_name=model_name,
+                        family=family,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        json_mode=json_mode,
+                        timeout=timeout,
+                    )
+                elif provider == "anthropic":
+                    result = await self._call_anthropic_async(
+                        model_spec=model_spec,
+                        model_name=model_name,
+                        family=family,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        timeout=timeout,
+                    )
+                else:
+                    raise ValueError(
+                        f"Unsupported LLM provider '{provider}' in model spec '{model_spec}'."
+                    )
+
+                self.circuit_breaker.record_success(provider)
+                if last_retry_delays:
+                    result.raw_metadata["retry_count"] = len(last_retry_delays)
+                    result.raw_metadata["retry_delays_s"] = [round(d, 4) for d in last_retry_delays]
+                return result
+            except Exception as exc:
+                is_retryable, retry_after = self._extract_retryable(exc)
+                if is_retryable and attempt < self.max_retries:
+                    delay = self._compute_retry_delay(attempt, retry_after)
+                    last_retry_delays.append(delay)
+                    await asyncio.sleep(delay)
+                    continue
                 self.circuit_breaker.record_failure(provider)
                 raise
-            self.circuit_breaker.record_success(provider)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if isinstance(res, LLMCallResponse):
-                return res
-            prompt_tok = max(1, (len(system_prompt) + len(user_prompt)) // 4)
-            comp_tok = max(1, len(res) // 4)
-            return LLMCallResponse(
-                text=res,
-                model_spec=model_spec,
-                provider="mock",
-                model_family=family,
-                latency_ms=round(elapsed_ms, 2),
-                prompt_tokens=prompt_tok,
-                completion_tokens=comp_tok,
-                total_tokens=prompt_tok + comp_tok,
-                cost_usd=0.0,
-            )
 
-        try:
-            if provider == "gemini":
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._call_gemini_sync,
-                        model_spec,
-                        model_name,
-                        family,
-                        system_prompt,
-                        user_prompt,
-                        temperature,
-                        max_output_tokens,
-                        json_mode,
-                    ),
-                    timeout=timeout,
-                )
-            elif provider == "ollama":
-                result = await self._call_ollama_async(
-                    model_spec=model_spec,
-                    model_name=model_name,
-                    family=family,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    max_output_tokens=max_output_tokens,
-                    json_mode=json_mode,
-                    timeout=timeout,
-                )
-            elif provider in {"groq", "openai", "openrouter"}:
-                result = await self._call_openai_compat_async(
-                    provider=provider,
-                    model_spec=model_spec,
-                    model_name=model_name,
-                    family=family,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    max_output_tokens=max_output_tokens,
-                    json_mode=json_mode,
-                    timeout=timeout,
-                )
-            elif provider == "anthropic":
-                result = await self._call_anthropic_async(
-                    model_spec=model_spec,
-                    model_name=model_name,
-                    family=family,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    max_output_tokens=max_output_tokens,
-                    timeout=timeout,
-                )
-            else:
-                raise ValueError(
-                    f"Unsupported LLM provider '{provider}' in model spec '{model_spec}'."
-                )
-        except Exception:
-            self.circuit_breaker.record_failure(provider)
-            raise
-
-        self.circuit_breaker.record_success(provider)
-        return result
+        raise RuntimeError(f"LLMGateway exhausted retries for '{model_spec}'.")
 
     def complete(
         self,
@@ -470,10 +553,17 @@ class LLMGateway:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.is_error:
-                raise RuntimeError(
+                msg = (
                     f"{provider} API error {resp.status_code} for model '{model_name}': "
                     f"{resp.text[:500]}"
                 )
+                if resp.status_code in RETRYABLE_HTTP_STATUSES:
+                    raise RetryableProviderError(
+                        msg,
+                        status_code=resp.status_code,
+                        retry_after_seconds=parse_retry_after(resp.headers.get("Retry-After")),
+                    )
+                raise RuntimeError(msg)
             data = resp.json()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

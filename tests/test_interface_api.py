@@ -124,7 +124,10 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     rag_res = client.post(
         "/api/chat/rag",
         headers=_bearer("alice", ["internal"]),
-        json={"query": "Email alice@apexcloud.io about the home office stipend"},
+        json={
+            "query": "Email alice@apexcloud.io about the home office stipend",
+            "await_async_grading": True,
+        },
     )
     assert rag_res.status_code == 200
     rag_body = rag_res.json()
@@ -143,7 +146,7 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     crm_res = client.post(
         "/api/agents/it-crm/run",
         headers=_bearer("rep_alice", ["support_tier2"]),
-        json={"query": "Issue $1200 refund on TKT-1002"},
+        json={"query": "Issue $1200 refund on TKT-1002", "await_async_grading": True},
     )
     assert crm_res.status_code == 200
     crm_body = crm_res.json()
@@ -155,6 +158,19 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     reg_res = client.get("/api/regressions", headers=_bearer("rev1", ["reviewer"])).json()
     assert len(reg_res["candidates"]) >= 1
     cand_id = reg_res["candidates"][0]["candidate_id"]
+    # Wave 3 Item 12: Regression promotion requires explicit human review first
+    unreviewed_res = client.post(
+        f"/api/regressions/{cand_id}/promote",
+        headers=_bearer("rev1", ["reviewer"]),
+        json={"agent_id": "it_crm_agent", "split": "failures"},
+    )
+    assert unreviewed_res.status_code == 409
+    review_reg_res = client.post(
+        f"/api/regressions/{cand_id}/review",
+        headers=_bearer("rev1", ["reviewer"]),
+        json={"decision": "approved", "notes": "Verified genuine over-limit failure."},
+    )
+    assert review_reg_res.status_code == 200
     promote_res = client.post(
         f"/api/regressions/{cand_id}/promote",
         headers=_bearer("rev1", ["reviewer"]),
@@ -169,7 +185,8 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
         "/api/calibration?status=pending", headers=_bearer("rev1", ["reviewer"])
     ).json()
     assert len(cal_res["items"]) >= 1
-    audit_id = cal_res["items"][0]["audit_id"]
+    rag_cal = next(i for i in cal_res["items"] if i["agent_id"] == "rag_km_agent")
+    audit_id = rag_cal["audit_id"]
     rev_res = client.post(
         f"/api/calibration/{audit_id}/review",
         headers=_bearer("rev1", ["reviewer"]),

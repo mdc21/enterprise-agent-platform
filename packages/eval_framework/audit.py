@@ -17,7 +17,11 @@ def _collect_relative_files(root: Path) -> dict[str, str]:
     if not root.exists():
         return files
     for path in sorted(root.rglob("*")):
-        if path.is_file() and path.name != "audit_report.md":
+        if (
+            path.is_file()
+            and path.name != "audit_report.md"
+            and not path.name.startswith("checkpoint_")
+        ):
             rel = path.relative_to(root).as_posix()
             files[rel] = path.read_text(encoding="utf-8")
     return files
@@ -92,12 +96,16 @@ def render_audit_report_markdown(report: FixerRunReport) -> str:
         "",
         f"- **Run ID:** `{report.run_id}`",
         f"- **Timestamp (UTC):** `{report.timestamp}`",
-        f"- **Promotion Verdict:** **{status_badge}** (promoted version: `{report.promoted_version or 'none'}`)",
+        f"- **Promotion Verdict:** **{status_badge}** (promoted version: `{report.promoted_version or 'none'}`, human review required: `{p.requires_human_review}`)",
         f"- **Validity / Power:** `{p.validity_status}` / `{p.power_status}` (`{p.paired_task_count}` paired tasks, min `{p.min_tasks_required}`, invalid trial rate `{p.invalid_trial_rate:.1%}`)",
+        f"- **Baseline Bundle Digest:** `{report.baseline_bundle_digest or report.val_baseline.bundle_digest}`",
+        f"- **Candidate Bundle Digest:** `{report.candidate_bundle_digest or report.val_candidate.bundle_digest}`",
         f"- **Protected Evaluator Digest:** `{p.baseline_evaluator_digest or report.evaluator_digest}` (tampering: `{p.tampering_detected}`)",
+        f"- **Judge Models / Prompt Hash:** `{', '.join(report.judge_models) or 'n/a'}` / `{report.judge_prompt_hash or 'n/a'}`",
+        f"- **Dataset Hashes (train / val):** `{report.train_dataset_hash[:16] if report.train_dataset_hash else 'n/a'}` / `{report.val_dataset_hash[:16] if report.val_dataset_hash else 'n/a'}`",
+        f"- **Git SHA / Branch:** `{report.git_sha or 'unknown'}` / `{report.git_branch or 'n/a (local diff only)'}`",
         f"- **Candidate Directory:** `{report.candidate_dir or 'n/a'}`",
         f"- **Interleaving Seed:** `{report.interleaving_seed}`",
-        f"- **Git Branch:** `{report.git_branch or 'n/a (local diff only)'}`",
         "",
         "## 1. Statistical Gate v2 Verdict",
         "",

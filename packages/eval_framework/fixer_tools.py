@@ -84,6 +84,34 @@ class FixerToolSpec:
         }
 
 
+PROTECTED_SECTION_MARKER = "<!-- PROTECTED_SECTION -->"
+PROMPT_TEXT_TOOLS: frozenset[str] = frozenset(
+    {"edit_prompt_section", "add_few_shot_example", "update_tool_description"}
+)
+
+
+def _normalize_section_name(name: str) -> str:
+    cleaned = re.sub(r"\s*\[PROTECTED\]\s*$", "", name.strip(), flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _extract_inline_protected_sections(markdown_text: str) -> set[str]:
+    """Identify any '## <Section>' marked with [PROTECTED] or <!-- PROTECTED_SECTION -->."""
+    protected: set[str] = set()
+    blocks = re.split(r"(?m)(?=^##\s+)", markdown_text)
+    for block in blocks:
+        m = re.match(r"^##\s+(.+?)\s*$", block, flags=re.MULTILINE)
+        if not m:
+            continue
+        raw_heading = m.group(1).strip()
+        if (
+            "[protected]" in raw_heading.lower()
+            or PROTECTED_SECTION_MARKER.lower() in block.lower()
+        ):
+            protected.add(_normalize_section_name(raw_heading))
+    return protected
+
+
 def _apply_edit_prompt_section(
     bundle: AgentBundle,
     args: BaseModel,
@@ -95,6 +123,25 @@ def _apply_edit_prompt_section(
         )
 
     existing = bundle.prompts.get(args.prompt_file, "")
+    target_norm = _normalize_section_name(args.section)
+
+    # Enforce protected sections from BOTH policy/gate_policy.yaml AND inline Markdown markers
+    policy_protected = {
+        _normalize_section_name(s)
+        for s in bundle.protected_policy.gate_policy.protected_prompt_sections
+    }
+    inline_protected = _extract_inline_protected_sections(existing)
+    all_protected = policy_protected | inline_protected
+    if target_norm in all_protected:
+        raise PatchValidationError(
+            f"Protected prompt section '{args.section}' in prompts/{args.prompt_file} "
+            "cannot be modified by the Fixer Agent."
+        )
+    if PROTECTED_SECTION_MARKER.lower() in args.content.lower():
+        raise PatchValidationError(
+            "Fixer content cannot inject or alter protected section markers."
+        )
+
     heading = f"## {args.section.strip()}"
     pattern = re.compile(
         rf"(?ms)^{re.escape(heading)}\s*\n.*?(?=^##\s+|\Z)",
@@ -247,6 +294,7 @@ class FixerToolRegistry:
             update={
                 "arguments": validated_args.model_dump(mode="json", exclude_none=True),
                 "applied": True,
+                "requires_human_review": patch.tool_name in PROMPT_TEXT_TOOLS,
                 "summary": summary,
             }
         )

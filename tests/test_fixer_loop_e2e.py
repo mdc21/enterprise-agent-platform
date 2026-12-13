@@ -323,6 +323,7 @@ async def test_full_six_step_fixer_loop_promotes_v2_with_audit_diff(tmp_path: Pa
         trials_per_task=3,
         create_git_branch=False,
         auto_promote=True,
+        prompt_patch_approved_by="qa_reviewer",
     )
 
     assert report.baseline_version == "v1"

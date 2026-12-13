@@ -517,6 +517,8 @@ def cmd_fix(args: argparse.Namespace) -> int:
             measure_aa_noise=args.measure_aa,
             auto_promote=args.auto_promote,
             actor_id=args.actor,
+            max_concurrency=args.concurrency,
+            resume_run_id=args.resume_run_id,
         )
     )
 
@@ -582,6 +584,24 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def cmd_verify_audit_chain(args: argparse.Namespace) -> int:
+    """Cryptographically verify the hash-chained audit trail (DB + JSONL)."""
+    store_dir = args.store_dir or os.getenv("EVAL_STORE_DIR", ".eval_store")
+    store = SQLiteTraceStore(store_dir)
+    result = store.verify_audit_chain()
+    status = "[bold green]VALID[/bold green]" if result.valid else "[bold red]TAMPERED / INVALID[/bold red]"
+    lines = [
+        f"Status: {status}",
+        f"SQLite events: {result.db_events} | JSONL events: {result.jsonl_events}",
+        f"First invalid seq: {result.first_invalid_seq if result.first_invalid_seq is not None else 'none'}",
+    ]
+    if result.errors:
+        lines.append("Errors:")
+        lines.extend(f"  - {e}" for e in result.errors[:10])
+    console.print(Panel.fit("\n".join(lines), title="Audit Chain Verification"))
+    return 0 if result.valid else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -679,6 +699,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override target candidates directory (default: <agent_dir>/candidates).",
     )
+    p_fix.add_argument(
+        "--concurrency",
+        type=int,
+        default=4,
+        help="Max concurrent offline trials (default: 4).",
+    )
+    p_fix.add_argument(
+        "--resume-run-id",
+        default=None,
+        help="Resume an interrupted Fixer run from its candidate checkpoint files.",
+    )
     p_fix.set_defaults(func=cmd_fix)
 
     p_rb = sub.add_parser(
@@ -690,6 +721,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--actor", default="cli_operator", help="Audit actor ID.")
     p_rb.add_argument("--agent-dir", default=None, help="Optional agent directory override.")
     p_rb.set_defaults(func=cmd_rollback)
+
+    p_audit = sub.add_parser(
+        "verify-audit-chain",
+        help="Verify cryptographic SHA-256 hash chain across SQLite audit_events and audit_trail.jsonl.",
+    )
+    p_audit.add_argument("--store-dir", default=None, help="Override TraceStore directory.")
+    p_audit.set_defaults(func=cmd_verify_audit_chain)
 
     return parser
 
