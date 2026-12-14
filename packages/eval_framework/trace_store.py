@@ -495,6 +495,7 @@ class SQLiteTraceStore(TraceStore):
                     stage TEXT NOT NULL,
                     cumulative_reward REAL NOT NULL,
                     passed_all_blocking INTEGER NOT NULL,
+                    idempotency_key TEXT,
                     payload_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_evals_trace ON evaluations(trace_id);
@@ -600,6 +601,18 @@ class SQLiteTraceStore(TraceStore):
             }
             if "payload_digest" not in post_cols:
                 conn.execute("ALTER TABLE audit_events ADD COLUMN payload_digest TEXT")
+
+            # 1c. Add `idempotency_key` column + unique index on evaluations (Wave C2)
+            eval_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(evaluations)").fetchall()
+            }
+            if "idempotency_key" not in eval_cols:
+                conn.execute("ALTER TABLE evaluations ADD COLUMN idempotency_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_evals_idempotency_key "
+                "ON evaluations(idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
 
             # 2. Migrate legacy `audit_events_legacy_v0` forward into hash-chained `audit_events` + JSONL
             if legacy_audit_renamed:
@@ -1123,25 +1136,43 @@ class SQLiteTraceStore(TraceStore):
     ) -> str:
         clean_record = self._redact_evaluation_record(record)
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO evaluations (
-                    eval_id, trace_id, timestamp, agent_id, agent_version,
-                    stage, cumulative_reward, passed_all_blocking, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clean_record.eval_id,
-                    clean_record.trace_id,
-                    clean_record.timestamp,
-                    clean_record.agent_id,
-                    clean_record.agent_version,
-                    clean_record.stage,
-                    clean_record.cumulative_reward,
-                    int(clean_record.passed_all_blocking),
-                    clean_record.model_dump_json(),
-                ),
-            )
+            if clean_record.idempotency_key:
+                existing = conn.execute(
+                    "SELECT eval_id FROM evaluations WHERE idempotency_key = ?",
+                    (clean_record.idempotency_key,),
+                ).fetchone()
+                if existing is not None:
+                    return str(existing["eval_id"])
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO evaluations (
+                        eval_id, trace_id, timestamp, agent_id, agent_version,
+                        stage, cumulative_reward, passed_all_blocking, idempotency_key, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_record.eval_id,
+                        clean_record.trace_id,
+                        clean_record.timestamp,
+                        clean_record.agent_id,
+                        clean_record.agent_version,
+                        clean_record.stage,
+                        clean_record.cumulative_reward,
+                        int(clean_record.passed_all_blocking),
+                        clean_record.idempotency_key,
+                        clean_record.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                if clean_record.idempotency_key:
+                    existing = conn.execute(
+                        "SELECT eval_id FROM evaluations WHERE idempotency_key = ?",
+                        (clean_record.idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        return str(existing["eval_id"])
+                raise
 
         self.log_audit_event(
             "evaluation_saved",

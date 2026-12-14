@@ -24,6 +24,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field
 
+from eval_framework.rate_limiter import TokenBucketRateLimiter
+
 
 class CrossModelIsolationError(ValueError):
     """Raised when an LLM-as-a-judge shares a model family with the Generator Agent."""
@@ -230,6 +232,7 @@ class LLMGateway:
         jitter_ratio: float = 0.25,
         cassette_store: Any | None = None,
         cost_cap_usd: float | None = None,
+        rate_limiter: TokenBucketRateLimiter | None = None,
     ) -> None:
         self.ollama_base_url = (
             ollama_base_url or os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
@@ -243,6 +246,7 @@ class LLMGateway:
         self.jitter_ratio = jitter_ratio
         self.cassette_store = cassette_store
         self.cost_cap_usd = cost_cap_usd
+        self.rate_limiter = rate_limiter
         self.total_cost_usd: float = 0.0
 
     def _compute_retry_delay(
@@ -364,6 +368,8 @@ class LLMGateway:
         self.circuit_breaker.before_call(provider)
 
         for attempt in range(self.max_retries + 1):
+            if self.rate_limiter is not None:
+                await self.rate_limiter.acquire(provider, model_name)
             t0 = time.perf_counter()
             try:
                 if provider == "mock":
@@ -446,6 +452,8 @@ class LLMGateway:
                     )
 
                 self.circuit_breaker.record_success(provider)
+                if self.rate_limiter is not None:
+                    self.rate_limiter.record_success(provider, model_name)
                 self.total_cost_usd = round(self.total_cost_usd + result.cost_usd, 8)
                 if last_retry_delays:
                     result.raw_metadata["retry_count"] = len(last_retry_delays)
@@ -464,6 +472,10 @@ class LLMGateway:
                 return result
             except Exception as exc:
                 is_retryable, retry_after = self._extract_retryable(exc)
+                if is_retryable and self.rate_limiter is not None:
+                    self.rate_limiter.record_rate_limit(
+                        provider, model_name, retry_after_seconds=retry_after
+                    )
                 if is_retryable and attempt < self.max_retries:
                     delay = self._compute_retry_delay(attempt, retry_after)
                     last_retry_delays.append(delay)

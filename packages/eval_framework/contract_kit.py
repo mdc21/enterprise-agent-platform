@@ -159,3 +159,57 @@ async def verify_job_queue_contract(queue: JobQueue) -> None:
     job_id = await queue.enqueue("async_grade", "trace-contract-1", {"agent_id": "test"})
     assert isinstance(job_id, str) and job_id
     await queue.drain()
+
+
+async def verify_durable_job_queue_contract(queue: Any) -> None:
+    """Verify full DurableJobQueue contract: no-PII, idempotency, leasing, backoff, DLQ."""
+    from datetime import datetime, timedelta, timezone
+
+    from eval_framework.job_queue import DurableJobQueue
+
+    assert isinstance(queue, DurableJobQueue)
+    assert isinstance(queue, JobQueue)
+
+    # 1. C3: Raw payload / PII rejected at enqueue time
+    for bad_meta in (
+        {"task_input": "raw user prompt"},
+        {"note": "contact alice@example.com"},
+    ):
+        try:
+            await queue.enqueue("stage2_grade", "t-pii", bad_meta)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError rejecting raw payload/PII: {bad_meta}")
+
+    # 2. C2: Idempotent deduplication returns identical job_id
+    meta = {"agent_id": "rag_km_agent", "verifier_ids": ["v1", "v2"], "evaluator_digest": "dig1"}
+    jid1 = await queue.enqueue("stage2_grade", "trace-idem-1", meta, max_attempts=2)
+    jid2 = await queue.enqueue("stage2_grade", "trace-idem-1", meta, max_attempts=2)
+    assert jid1 == jid2
+
+    # 3. Claim -> crash (lease expires) -> second worker reclaims
+    t0 = datetime.now(timezone.utc) + timedelta(seconds=1)
+    claimed_1 = await queue.claim_next("worker-1", lease_seconds=30.0, now=t0)
+    assert claimed_1 is not None and claimed_1.job_id == jid1 and claimed_1.attempts == 1
+    assert await queue.claim_next("worker-2", lease_seconds=30.0, now=t0 + timedelta(seconds=10)) is None
+
+    reclaimed = await queue.claim_next("worker-2", lease_seconds=30.0, now=t0 + timedelta(seconds=35))
+    assert reclaimed is not None and reclaimed.job_id == jid1 and reclaimed.attempts == 2
+    assert reclaimed.worker_id == "worker-2"
+
+    # 4. Fail at max_attempts -> moves to dead_letter -> operator requeues -> ack succeeds
+    dlq_job = await queue.fail(jid1, "Simulated crash for alice@example.com", now=t0 + timedelta(seconds=36))
+    assert dlq_job.status == "dead_letter"
+    assert "alice@example.com" not in dlq_job.last_error
+    assert any(j.job_id == jid1 for j in await queue.list_dead_letters())
+
+    requeued = await queue.requeue_dead_letter(jid1)
+    assert requeued.status == "queued" and requeued.attempts == 0
+
+    claimed_3 = await queue.claim_next("worker-3", lease_seconds=30.0)
+    assert claimed_3 is not None and claimed_3.job_id == jid1
+    done = await queue.ack(jid1, result_summary={"eval_id": "ev-1", "cumulative_reward": 0.95})
+    assert done.status == "succeeded"
+    fetched = await queue.get_job(jid1)
+    assert fetched is not None and fetched.status == "succeeded"

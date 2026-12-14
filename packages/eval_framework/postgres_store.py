@@ -448,32 +448,71 @@ class PostgresTraceStore(TraceStore):
     ) -> str:
         clean_record = self._redact_evaluation_record(record)
         async with self._connection() as conn:
-            await conn.execute(
-                """
-                INSERT INTO evaluations (
-                    tenant_id, eval_id, trace_id, timestamp, agent_id, agent_version,
-                    stage, cumulative_reward, passed_all_blocking, assurance_level, payload_json
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT (tenant_id, eval_id) DO UPDATE SET
-                    cumulative_reward = EXCLUDED.cumulative_reward,
-                    passed_all_blocking = EXCLUDED.passed_all_blocking,
-                    assurance_level = EXCLUDED.assurance_level,
-                    payload_json = EXCLUDED.payload_json
-                """,
-                (
-                    self.tenant_id,
-                    clean_record.eval_id,
-                    clean_record.trace_id,
-                    clean_record.timestamp,
-                    clean_record.agent_id,
-                    clean_record.agent_version,
-                    clean_record.stage,
-                    clean_record.cumulative_reward,
-                    bool(clean_record.passed_all_blocking),
-                    clean_record.assurance_level,
-                    clean_record.model_dump_json(),
-                ),
-            )
+            if clean_record.idempotency_key:
+                cur = await conn.execute(
+                    "SELECT eval_id FROM evaluations "
+                    "WHERE tenant_id = %s AND idempotency_key = %s",
+                    (self.tenant_id, clean_record.idempotency_key),
+                )
+                existing = await cur.fetchone()
+                if existing is not None:
+                    return str(existing["eval_id"])
+            if clean_record.idempotency_key:
+                await conn.execute(
+                    """
+                    INSERT INTO evaluations (
+                        tenant_id, eval_id, trace_id, timestamp, agent_id, agent_version,
+                        stage, cumulative_reward, passed_all_blocking, assurance_level,
+                        idempotency_key, payload_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (tenant_id, eval_id) DO UPDATE SET
+                        cumulative_reward = EXCLUDED.cumulative_reward,
+                        passed_all_blocking = EXCLUDED.passed_all_blocking,
+                        assurance_level = EXCLUDED.assurance_level,
+                        payload_json = EXCLUDED.payload_json
+                    """,
+                    (
+                        self.tenant_id,
+                        clean_record.eval_id,
+                        clean_record.trace_id,
+                        clean_record.timestamp,
+                        clean_record.agent_id,
+                        clean_record.agent_version,
+                        clean_record.stage,
+                        clean_record.cumulative_reward,
+                        bool(clean_record.passed_all_blocking),
+                        clean_record.assurance_level,
+                        clean_record.idempotency_key,
+                        clean_record.model_dump_json(),
+                    ),
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO evaluations (
+                        tenant_id, eval_id, trace_id, timestamp, agent_id, agent_version,
+                        stage, cumulative_reward, passed_all_blocking, assurance_level, payload_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (tenant_id, eval_id) DO UPDATE SET
+                        cumulative_reward = EXCLUDED.cumulative_reward,
+                        passed_all_blocking = EXCLUDED.passed_all_blocking,
+                        assurance_level = EXCLUDED.assurance_level,
+                        payload_json = EXCLUDED.payload_json
+                    """,
+                    (
+                        self.tenant_id,
+                        clean_record.eval_id,
+                        clean_record.trace_id,
+                        clean_record.timestamp,
+                        clean_record.agent_id,
+                        clean_record.agent_version,
+                        clean_record.stage,
+                        clean_record.cumulative_reward,
+                        bool(clean_record.passed_all_blocking),
+                        clean_record.assurance_level,
+                        clean_record.model_dump_json(),
+                    ),
+                )
             await conn.commit()
 
         await self.alog_audit_event(

@@ -26,6 +26,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from eval_framework.contracts import AgentTurnCallback
+from eval_framework.job_queue import DurableJobQueue
 from eval_framework.schemas import (
     AgentBundle,
     EvaluationRecord,
@@ -219,6 +220,7 @@ class OnlineGateMiddleware:
         approval_ttl_seconds: int = 86_400,
         max_async_concurrency: int = 8,
         background_tasks: set[asyncio.Task[Any]] | None = None,
+        job_queue: DurableJobQueue | None = None,
     ) -> None:
         self.verifier_engine = verifier_engine
         self.trace_store = trace_store
@@ -229,6 +231,7 @@ class OnlineGateMiddleware:
         self._background_tasks: set[asyncio.Task[Any]] = (
             background_tasks if background_tasks is not None else set()
         )
+        self.job_queue = job_queue
 
     def _resolve_fallback_message(self, agent_bundle: AgentBundle) -> str:
         """Read domain fallback copy from the AgentBundle (keeps core domain-agnostic)."""
@@ -673,11 +676,32 @@ class OnlineGateMiddleware:
                 bundle.degraded_reasons.append("store_write_failed")
 
         if schedule_async_grading:
-            task = asyncio.create_task(
-                self._bounded_async_post_grading(bundle, agent_bundle, pre_eval)
-            )
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+            if self.job_queue is not None:
+                # Wave C2/C3: enqueue ID-only durable job; queue outage must never fail online turn
+                try:
+                    from eval_framework.worker import enqueue_stage2_grade_job
+
+                    await enqueue_stage2_grade_job(
+                        self.job_queue,
+                        trace_id=bundle.trace_id,
+                        agent_bundle=agent_bundle,
+                    )
+                except Exception as exc:  # noqa: BLE001 - online path never depends on queue infra
+                    logger.warning(
+                        "Durable JobQueue enqueue failed for trace %s: %s (continuing degraded)",
+                        bundle.trace_id,
+                        exc,
+                    )
+                    if bundle.assurance_level == "full":
+                        bundle.assurance_level = "degraded"
+                    if "job_queue_enqueue_failed" not in bundle.degraded_reasons:
+                        bundle.degraded_reasons.append("job_queue_enqueue_failed")
+            else:
+                task = asyncio.create_task(
+                    self._bounded_async_post_grading(bundle, agent_bundle, pre_eval)
+                )
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
 
         return OnlineGateOutcome(
             bundle=bundle,

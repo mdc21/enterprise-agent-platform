@@ -24,6 +24,7 @@ from eval_framework.provenance import (
     get_git_sha,
     get_judge_models,
 )
+from eval_framework.rate_limiter import JudgeConcurrencyLimiter
 from eval_framework.schemas import (
     AgentBundle,
     AssuranceLevel,
@@ -100,9 +101,11 @@ class VerifierEngine:
         registry: VerifierRegistry,
         *,
         trace_store: TraceStore | None = None,
+        judge_limiter: JudgeConcurrencyLimiter | None = None,
     ) -> None:
         self.registry = registry
         self.trace_store = trace_store
+        self.judge_limiter = judge_limiter or JudgeConcurrencyLimiter()
 
     def validate_cross_model_isolation(self, agent_bundle: AgentBundle) -> None:
         """Verify LLM judge models belong to a different model family than the generator."""
@@ -173,11 +176,15 @@ class VerifierEngine:
             },
         ) as v_span:
             try:
-                coro = verifier.evaluate(bundle, spec)
-                if timeout_seconds is not None and spec.kind != "deterministic":
-                    result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+                if spec.kind != "deterministic":
+                    async with self.judge_limiter.slot():
+                        coro = verifier.evaluate(bundle, spec)
+                        if timeout_seconds is not None:
+                            result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+                        else:
+                            result = await coro
                 else:
-                    result = await coro
+                    result = await verifier.evaluate(bundle, spec)
 
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 score = max(0.0, min(1.0, float(result.score)))

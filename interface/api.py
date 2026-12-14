@@ -34,11 +34,12 @@ from eval_framework.auth import (
     require_any_role,
     validate_version_id,
 )
+from eval_framework.job_queue import DurableJobQueue, build_job_queue_from_env
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.outbox import OutboxTraceStore
 from eval_framework.registry import AgentPlugin, AgentRegistry
-from eval_framework.schemas import AgentBundle, HITLApprovalRecord
+from eval_framework.schemas import AgentBundle, HITLApprovalRecord, JobStatus
 from eval_framework.store_cli import build_trace_store_from_env
 from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
@@ -172,6 +173,7 @@ class ApprovalDecisionRequest(BaseModel):
 def create_app(
     *,
     trace_store: TraceStore | None = None,
+    job_queue: DurableJobQueue | None = None,
     llm_gateway: LLMGateway | None = None,
     rag_env: Any | None = None,
     rag_bundle_override: Any | None = None,
@@ -189,6 +191,19 @@ def create_app(
 
     stage2_tasks: set[asyncio.Task[Any]] = set()
     store = trace_store or build_trace_store_from_env()
+    # Durable JobQueue for Job Status / DLQ API; OnlineGate uses it when explicitly passed
+    # or when EVAL_DURABLE_WORKERS_ENABLED=true (keeping zero-infra in-process as default).
+    durable_workers_enabled = os.getenv("EVAL_DURABLE_WORKERS_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    status_queue: DurableJobQueue = job_queue or build_job_queue_from_env(
+        getattr(store, "store_dir", None)
+    )
+    online_job_queue: DurableJobQueue | None = (
+        job_queue if job_queue is not None else (status_queue if durable_workers_enabled else None)
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -293,6 +308,7 @@ def create_app(
             store,
             max_async_concurrency=max_async_concurrency,
             background_tasks=stage2_tasks,
+            job_queue=online_job_queue,
         )
         run_turn = plugin.create_online_runner(bundle, gateway, gate, u_ctx, req_params)
 
@@ -742,6 +758,60 @@ def create_app(
                 ) from exc
 
         return {"approval": decided.model_dump(mode="json"), "actor_id": principal.user_id}
+
+    @app.get("/api/jobs")
+    async def list_jobs(
+        status: JobStatus | None = Query(default=None),  # noqa: B008
+        job_type: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        jobs = await status_queue.list_jobs(status=status, job_type=job_type, limit=limit)
+        return {"jobs": [j.model_dump(mode="json") for j in jobs]}
+
+    @app.get("/api/jobs/dlq")
+    async def list_dead_letter_jobs(
+        limit: int = Query(default=50, ge=1, le=500),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        jobs = await status_queue.list_dead_letters(limit=limit)
+        return {"dead_letters": [j.model_dump(mode="json") for j in jobs]}
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job_status(
+        job_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        job = await status_queue.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return {"job": job.model_dump(mode="json")}
+
+    @app.post("/api/jobs/{job_id}/retry")
+    async def retry_dead_letter_job(
+        job_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"admin"})
+        try:
+            requeued = await status_queue.requeue_dead_letter(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await store.alog_audit_event(
+            "job_dlq_requeued",
+            {
+                "job_id": job_id,
+                "job_type": requeued.job_type,
+                "ref_id": requeued.ref_id,
+                "actor_id": principal.user_id,
+            },
+        )
+        return {"job": requeued.model_dump(mode="json"), "actor_id": principal.user_id}
 
     @app.get("/api/audit-events")
     async def list_audit_events(

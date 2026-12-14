@@ -492,6 +492,8 @@ class EvaluationRecord(BaseModel):
     judge_models: list[str] = Field(default_factory=list)
     judge_prompt_hash: str = ""
     git_sha: str = ""
+    # Idempotency key for crash-safe durable workers (Phase 4 Wave C — C2)
+    idempotency_key: str | None = None
 
 
 class HITLApprovalRecord(BaseModel):
@@ -802,3 +804,32 @@ class FixerRunReport(BaseModel):
     git_branch: str | None = None
     git_diff: str = ""
     audit_report_path: str | None = None
+
+
+JobStatus = Literal["queued", "running", "succeeded", "failed", "dead_letter"]
+JobType = Literal["stage2_grade", "benchmark_run", "fixer_run"]
+
+
+class JobRecord(BaseModel):
+    """Durable background job record (Phase 4 Wave C — C1/C2/C3).
+
+    Carries ONLY IDs and scalar metadata — NEVER raw user text or PII payloads.
+    """
+
+    job_id: str = Field(default_factory=lambda: str(uuid4()))
+    tenant_id: str = "default"
+    job_type: str
+    ref_id: str
+    idempotency_key: str
+    status: JobStatus = "queued"
+    attempts: int = 0
+    max_attempts: int = Field(default=3, ge=1, le=20)
+    next_run_at: str = Field(default_factory=utc_now_iso)
+    lease_expires_at: str | None = None
+    worker_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    checkpoint_path: str | None = None
+    result_summary: dict[str, Any] | None = None
+    last_error: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

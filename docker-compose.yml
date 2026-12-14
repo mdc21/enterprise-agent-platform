@@ -113,7 +113,7 @@ services:
       start_period: 15s
 
   # ------------------------------------------------------------------
-  # Profile: workers (Redis + background outbox/async worker)
+  # Profile: workers (Durable Postgres JobQueue Worker + Outbox Shipper; optional Redis)
   # ------------------------------------------------------------------
   redis:
     image: redis:7.4.2-alpine
@@ -142,17 +142,23 @@ services:
     environment:
       EVAL_OUTBOX_ENABLED: "true"
       EVAL_OUTBOX_DIR: /data/eval_outbox
+      EVAL_DURABLE_WORKERS_ENABLED: "true"
     command:
       - python
       - -c
       - |
         import asyncio
+        from eval_framework.job_queue import build_job_queue_from_env
         from eval_framework.outbox import OutboxTraceStore
         from eval_framework.store_cli import build_trace_store_from_env
+        from eval_framework.worker import DurableWorker
         async def run():
             store = build_trace_store_from_env()
+            queue = build_job_queue_from_env()
+            worker = DurableWorker(queue)
             if isinstance(store, OutboxTraceStore):
                 store.start_shipper()
+            worker.start()
             while True:
                 await asyncio.sleep(5)
         asyncio.run(run())
