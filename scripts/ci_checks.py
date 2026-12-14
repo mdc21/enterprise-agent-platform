@@ -17,6 +17,13 @@ from pathlib import Path
 
 from eval_framework.registry import AgentRegistry
 
+TEST_ID_RE = re.compile(r"\bT(?:35|4)-[A-Za-z0-9.]+-\d+\b")
+GUARDED_DOC_CLAIMS: tuple[str, ...] = (
+    "tamper-evident",
+    "zero latency impact",
+    "proven promotion",
+    "rbac propagation",
+)
 IMMUTABLE_VERSION_RE = re.compile(r"^agents/[^/]+/versions/v\d+/")
 PROTECTED_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^agents/[^/]+/versions/v\d+/policy/"),
@@ -51,6 +58,32 @@ def git_diff_name_status(base_ref: str, head_ref: str = "HEAD") -> list[tuple[st
             path = parts[-1].strip()
             entries.append((status, path))
     return entries
+
+
+def lint_docs_claims(root: Path | None = None) -> list[str]:
+    """Fail if guarded claims appear in README or docs/ without a linked acceptance test ID (T35-0.2-1)."""
+    repo_root = (root or Path.cwd()).resolve()
+    targets: list[Path] = []
+    readme = repo_root / "README.md"
+    if readme.exists():
+        targets.append(readme)
+    docs_dir = repo_root / "docs"
+    if docs_dir.is_dir():
+        targets.extend(sorted(docs_dir.glob("*.md")))
+
+    violations: list[str] = []
+    for path in targets:
+        rel = path.relative_to(repo_root).as_posix()
+        if rel in {"docs/ACCEPTANCE_TEST_PLAN.md", "docs/CLAIMS_REGISTER.md"}:
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            lower = line.lower()
+            for claim in GUARDED_DOC_CLAIMS:
+                if claim in lower and not TEST_ID_RE.search(line):
+                    violations.append(
+                        f"{rel}:{lineno}: unlinked guarded claim '{claim}' missing T35-*/T4-* test ID."
+                    )
+    return violations
 
 
 def check_bundle_immutability(changes: list[tuple[str, str]]) -> list[str]:
@@ -109,8 +142,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("bundle-immutability")
     sub.add_parser("protected-files-check")
     sub.add_parser("discover-affected-agents")
+    sub.add_parser("docs-lint")
 
     args = parser.parse_args(argv)
+    if args.command == "docs-lint":
+        violations = lint_docs_claims()
+        print(json.dumps({"ok": not violations, "violations": violations}, indent=2))
+        return 1 if violations else 0
+
     changes = git_diff_name_status(args.base_ref, args.head_ref)
 
     if args.command == "bundle-immutability":

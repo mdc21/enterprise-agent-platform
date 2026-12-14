@@ -158,10 +158,18 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     reg_res = client.get("/api/regressions", headers=_bearer("rev1", ["reviewer"])).json()
     assert len(reg_res["candidates"]) >= 1
     cand_id = reg_res["candidates"][0]["candidate_id"]
-    # Wave 3 Item 12: Regression promotion requires explicit human review first
+    # Wave 3 Item 12: Regression promotion requires admin role (403 for reviewer) & explicit human review first (409)
+    assert (
+        client.post(
+            f"/api/regressions/{cand_id}/promote",
+            headers=_bearer("rev1", ["reviewer"]),
+            json={"agent_id": "it_crm_agent", "split": "failures"},
+        ).status_code
+        == 403
+    )
     unreviewed_res = client.post(
         f"/api/regressions/{cand_id}/promote",
-        headers=_bearer("rev1", ["reviewer"]),
+        headers=_bearer("adm1", ["admin"]),
         json={"agent_id": "it_crm_agent", "split": "failures"},
     )
     assert unreviewed_res.status_code == 409
@@ -173,11 +181,11 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     assert review_reg_res.status_code == 200
     promote_res = client.post(
         f"/api/regressions/{cand_id}/promote",
-        headers=_bearer("rev1", ["reviewer"]),
+        headers=_bearer("adm1", ["admin"]),
         json={"agent_id": "it_crm_agent", "split": "failures"},
     )
     assert promote_res.status_code == 200
-    assert promote_res.json()["actor_id"] == "rev1"
+    assert promote_res.json()["actor_id"] == "adm1"
     assert (crm_ds / "failures.jsonl").exists()
 
     # 6. Human Calibration Queue + Review + Agreement (requires reviewer/admin)
@@ -196,8 +204,10 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     assert rev_res.json()["item"]["status"] == "reviewed"
     assert rev_res.json()["actor_id"] == "rev1"
 
-    # 7. Audit events endpoint records actors
+    # 7. Audit events endpoint requires admin and records actors
+    assert client.get("/api/audit-events?limit=30", headers=_bearer("rev1", ["reviewer"])).status_code == 403
     audit_events = client.get(
-        "/api/audit-events?limit=30", headers=_bearer("rev1", ["reviewer"])
+        "/api/audit-events?limit=30", headers=_bearer("adm1", ["admin"])
     ).json()
     assert any(e["payload"].get("actor_id") == "rev1" for e in audit_events["events"])
+    assert any(e["payload"].get("actor_id") == "adm1" for e in audit_events["events"])

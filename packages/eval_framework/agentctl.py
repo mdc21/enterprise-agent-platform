@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -122,6 +123,16 @@ def _build_gateway(args: argparse.Namespace, *, force_mock: bool = False) -> LLM
 def _get_store(args: argparse.Namespace) -> TraceStore:
     store_dir = getattr(args, "store_dir", None)
     return build_trace_store_from_env(store_dir)
+
+
+def _get_api_bearer_token() -> str:
+    """Resolve API bearer token from env or exit 1 with a clear error (T4-D6-5)."""
+    token = (os.getenv("EVAL_API_TOKEN") or os.getenv("AGENTCTL_API_TOKEN") or "").strip()
+    if not token:
+        raise PermissionError(
+            "Missing bearer token: set EVAL_API_TOKEN or AGENTCTL_API_TOKEN before calling API-backed commands."
+        )
+    return token
 
 
 def _resolve_plugin(registry: AgentRegistry, agent_id: str) -> AgentPlugin:
@@ -889,7 +900,7 @@ def _normalize_argv(argv: list[str], registry: AgentRegistry) -> list[str]:
     if len(rest) >= 2:
         first_canonical = AGENT_SHORT_ALIASES.get(rest[0], rest[0])
         second = rest[1]
-        if (registry.has(first_canonical) or rest[0] in AGENT_SHORT_ALIASES) and second in AGENT_FIRST_COMMANDS:
+        if second in AGENT_FIRST_COMMANDS and rest[0] not in AGENT_FIRST_COMMANDS:
             if second in {"verify-audit", "verify-audit-chain"}:
                 return [*prefix, second, *rest[2:]]
             return [*prefix, second, first_canonical, *rest[2:]]
@@ -902,7 +913,23 @@ def main(argv: list[str] | None = None, *, registry: AgentRegistry | None = None
     normalized = _normalize_argv(raw_argv, reg)
     parser = build_parser()
     args = parser.parse_args(normalized)
-    return args.func(args, reg)
+    if getattr(args, "api_url", None):
+        try:
+            _get_api_bearer_token()
+        except PermissionError as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return 1
+    try:
+        return args.func(args, reg)
+    except KeyError as exc:
+        print(json.dumps({"error": f"Unknown agent: {exc}"}, indent=2), file=sys.stderr)
+        return 4
+    except PermissionError as exc:
+        print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

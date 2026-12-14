@@ -75,6 +75,9 @@ jobs:
       - name: Run full test suite (Waves 0–3 + Wave A contracts)
         run: pytest -v
 
+      - name: Lint documentation claims against test plan (T35-0.2-1)
+        run: python scripts/ci_checks.py docs-lint
+
       - name: Enforce immutable bundle versions (no edits to existing versions/vN/)
         if: github.event_name == 'pull_request'
         run: python scripts/ci_checks.py --base-ref "${{ inputs.base_ref }}" bundle-immutability

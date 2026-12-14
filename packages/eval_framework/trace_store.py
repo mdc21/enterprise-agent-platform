@@ -1744,11 +1744,15 @@ class SQLiteTraceStore(TraceStore):
             }
         )
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, payload_json = ? "
-                "WHERE approval_id = ?",
+                "WHERE approval_id = ? AND status = 'pending'",
                 (decision, now_iso, approver_id, updated.model_dump_json(), approval_id),
             )
+            if cur.rowcount == 0:
+                raise ValueError(
+                    f"Approval '{approval_id}' was already decided concurrently."
+                )
         self.log_audit_event(
             f"hitl_approval_{decision}",
             {

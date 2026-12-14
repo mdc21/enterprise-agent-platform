@@ -300,7 +300,7 @@ async def test_c2_c3_worker_kill_mid_run_produces_no_duplicate_evals_and_zero_pi
     assert "task_input" not in raw_queue_dump
 
     # C2 CRASH SIMULATION: Worker 1 claims job, runs handler (saving eval), then DIES before ack!
-    t0 = datetime(2026, 12, 14, 1, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime.now(timezone.utc) + timedelta(seconds=1)
     stage2_handler = make_stage2_grade_handler(
         trace_store=store,
         resolve_agent_bundle=lambda _aid, _ver: bundle_cfg,

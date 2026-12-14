@@ -8,6 +8,8 @@ A reusable, domain-agnostic evaluation and self-improvement platform for enterpr
 - [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md) — As-built Technical Architecture, strict implemented vs. planned matrix, versions & dependencies
 - [docs/IMPLEMENTATION_SUMMARY.md](docs/IMPLEMENTATION_SUMMARY.md) — Implemented functionality, verified capabilities & known hardening gaps
 - [docs/AGENT_ONBOARDING_GUIDE.md](docs/AGENT_ONBOARDING_GUIDE.md) — Step-by-step guide for external teams (native Python `asyncio`, LangGraph, PydanticAI, custom services) to integrate with `eval_framework`
+- [docs/ACCEPTANCE_TEST_PLAN.md](docs/ACCEPTANCE_TEST_PLAN.md) — 221-test Acceptance Test Plan covering Phase 3.5 and Phase 4 (`T35-*` / `T4-*`)
+- [docs/CLAIMS_REGISTER.md](docs/CLAIMS_REGISTER.md) — Claims-to-Test-ID traceability & qualification register (`T35-0.2-2`)
 - [docs/PHASE3_5_HARDENING.md](docs/PHASE3_5_HARDENING.md) — Phase 3.5 architectural & security hardening waves (6 design corrections)
 - [docs/PHASE4_ROADMAP.md](docs/PHASE4_ROADMAP.md) — Phase 4 roadmap (FinOps cost control, LangGraph/REST connectors, Day-2 Ops, On-Prem stack)
 

@@ -22,6 +22,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from agents.it_crm_agent.agent import ITCRMAgent
 from agents.it_crm_agent.config import load_it_crm_bundle
@@ -116,7 +117,18 @@ async def test_circuit_breaker_and_pre_action_always_fail_closed(tmp_path: Path)
         await gateway.acomplete(model_spec="mock/judge_b", system_prompt="s", user_prompt="u")
     assert calls["n"] == 2
 
-    # Pre-Action verifier with on_error="fail_open" in YAML MUST STILL fail closed!
+    # Pre-Action verifier with on_error="fail_open" MUST fail validation at load time (T35-2-4),
+    # and even a constructed pre_action verifier with on_error="fail_open" fails closed at runtime!
+    with pytest.raises(ValidationError, match="fail_open"):
+        VerifierSpec(
+            verifier_id="custom_pre_action",
+            mode="pre_action",
+            kind="deterministic",
+            weight=1.0,
+            threshold=1.0,
+            on_error="fail_open",
+        )
+
     class BrokenPreActionVerifier(Verifier):
         verifier_id = "custom_pre_action"
         kind = "deterministic"
@@ -128,13 +140,15 @@ async def test_circuit_breaker_and_pre_action_always_fail_closed(tmp_path: Path)
     v1_with_pa = v1.model_copy(
         update={
             "verifiers": [
-                VerifierSpec(
+                VerifierSpec.model_construct(
                     verifier_id="custom_pre_action",
                     mode="pre_action",
                     kind="deterministic",
                     weight=1.0,
                     threshold=1.0,
-                    on_error="fail_open",  # Must be overridden to fail_closed for pre_action!
+                    enabled=True,
+                    on_error="fail_open",
+                    on_timeout="fail_closed",
                 )
             ]
         }

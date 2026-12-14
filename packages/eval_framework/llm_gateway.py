@@ -73,50 +73,81 @@ def parse_retry_after(header_value: str | None) -> float | None:
 
 
 class ProviderCircuitBreaker:
-    """Per-provider circuit breaker preventing cascading stalls during upstream 404/429/5xx outages."""
+    """Per-provider sliding-window circuit breaker with half-open probe & injectable clock (T35-2-6)."""
 
     def __init__(
         self,
         *,
-        failure_threshold: int = 3,
+        failure_threshold: int = 5,
+        window_seconds: float = 60.0,
         cooldown_seconds: float = 30.0,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.failure_threshold = failure_threshold
+        self.window_seconds = window_seconds
         self.cooldown_seconds = cooldown_seconds
-        self._consecutive_failures: dict[str, int] = {}
+        self._clock = clock or time.monotonic
+        self._failure_timestamps: dict[str, list[float]] = {}
         self._opened_until: dict[str, float] = {}
+        self._half_open_probe_in_flight: dict[str, bool] = {}
+
+    def _prune_window(self, provider: str, now: float) -> list[float]:
+        cutoff = now - self.window_seconds
+        stamps = [ts for ts in self._failure_timestamps.get(provider, []) if ts >= cutoff]
+        self._failure_timestamps[provider] = stamps
+        return stamps
 
     def before_call(self, provider: str) -> None:
-        until = self._opened_until.get(provider, 0.0)
-        now = time.monotonic()
+        now = self._clock()
+        until = self._opened_until.get(provider)
+        if until is None:
+            return
         if until > now:
             remaining = round(until - now, 1)
             raise CircuitOpenError(
                 f"Circuit breaker OPEN for provider '{provider}' ({remaining}s cooldown remaining)."
             )
+        # Cooldown elapsed: allow exactly one half-open probe call.
+        if self._half_open_probe_in_flight.get(provider, False):
+            raise CircuitOpenError(
+                f"Circuit breaker HALF-OPEN probe already in flight for provider '{provider}'."
+            )
+        self._half_open_probe_in_flight[provider] = True
 
     def record_success(self, provider: str) -> None:
-        self._consecutive_failures[provider] = 0
+        self._failure_timestamps[provider] = []
         self._opened_until.pop(provider, None)
+        self._half_open_probe_in_flight.pop(provider, None)
 
     def record_failure(self, provider: str) -> bool:
-        count = self._consecutive_failures.get(provider, 0) + 1
-        self._consecutive_failures[provider] = count
-        if count >= self.failure_threshold:
-            self._opened_until[provider] = time.monotonic() + self.cooldown_seconds
+        now = self._clock()
+        if self._half_open_probe_in_flight.pop(provider, False):
+            self._opened_until[provider] = now + self.cooldown_seconds
+            return True
+        stamps = self._prune_window(provider, now)
+        stamps.append(now)
+        self._failure_timestamps[provider] = stamps
+        if len(stamps) >= self.failure_threshold:
+            self._opened_until[provider] = now + self.cooldown_seconds
             return True
         return False
 
     def is_open(self, provider: str) -> bool:
-        return self._opened_until.get(provider, 0.0) > time.monotonic()
+        until = self._opened_until.get(provider)
+        if until is None:
+            return False
+        now = self._clock()
+        if until > now:
+            return True
+        return bool(self._half_open_probe_in_flight.get(provider, False))
 
     def status(self) -> dict[str, dict[str, Any]]:
-        now = time.monotonic()
-        providers = set(self._consecutive_failures.keys()) | set(self._opened_until.keys())
+        now = self._clock()
+        providers = set(self._failure_timestamps.keys()) | set(self._opened_until.keys())
         return {
             p: {
-                "consecutive_failures": self._consecutive_failures.get(p, 0),
-                "open": self._opened_until.get(p, 0.0) > now,
+                "consecutive_failures": len(self._prune_window(p, now)),
+                "open": self.is_open(p),
                 "cooldown_remaining_s": round(max(0.0, self._opened_until.get(p, 0.0) - now), 1),
             }
             for p in sorted(providers)

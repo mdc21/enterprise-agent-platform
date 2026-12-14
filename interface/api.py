@@ -336,9 +336,10 @@ def create_app(
         )
         run_turn = plugin.create_online_runner(bundle, gateway, gate, u_ctx, req_params)
 
-        # Ungated mode is NEVER client-controllable; allowed only via dev env var + admin role
+        # Ungated mode is NEVER client-controllable; allowed only via PLATFORM_ENV=dev + PLATFORM_ALLOW_UNGATED=1 + admin role (T35-1-5)
         allow_ungated_dev = (
-            os.getenv("EVAL_ALLOW_UNGATED_DEV", "").lower() == "true"
+            os.getenv("PLATFORM_ENV", "prod").lower() == "dev"
+            and os.getenv("PLATFORM_ALLOW_UNGATED", "0") == "1"
             and "admin" in {r.lower() for r in principal.roles}
         )
         if allow_ungated_dev:
@@ -404,6 +405,15 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        """Unauthenticated status-only liveliness endpoint (T35-1-10)."""
+        return {"status": "ok"}
+
+    @app.get("/api/dashboard/counts")
+    async def dashboard_counts(
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        """Authenticated dashboard KPI counts, store status, and registered agents."""
+        _require_roles(principal, {"reviewer", "approver", "admin"})
         store_dir_val = getattr(store, "store_dir", None)
         if store_dir_val is None and isinstance(store, OutboxTraceStore):
             store_dir_val = getattr(store.downstream, "store_dir", None)
@@ -423,7 +433,7 @@ def create_app(
             payload["pending_regressions"] = counts.pending_regressions
             payload["pending_calibrations"] = counts.pending_calibrations
             payload["pending_approvals"] = counts.pending_approvals
-        except Exception as exc:  # noqa: BLE001 - health stays responsive during store outage
+        except Exception as exc:  # noqa: BLE001
             payload["status"] = "degraded"
             payload["store_error"] = str(exc)
         return payload
@@ -657,7 +667,7 @@ def create_app(
         req: GatePromoteCandidateRequest,
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        _require_roles(principal, {"approver", "admin"})
+        _require_roles(principal, {"admin"})
         clean_run = _validate_candidate_run_id(run_id)
         plugin = _resolve_plugin(agent_id)
         vreg = VersionRegistry(_resolve_agent_dir(plugin))
@@ -737,7 +747,7 @@ def create_app(
         req: HumanOverridePromoteRequest,
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        _require_roles(principal, {"approver", "admin"})
+        _require_roles(principal, {"admin"})
         plugin = _resolve_plugin(agent_id)
         vreg = VersionRegistry(_resolve_agent_dir(plugin))
         cand_dir = (vreg.candidates_dir / req.candidate_run_id).resolve()
@@ -878,7 +888,7 @@ def create_app(
         req: PromoteRegressionRequest | None = None,
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        _require_roles(principal, {"reviewer", "admin"})
+        _require_roles(principal, {"admin"})
         body = req or PromoteRegressionRequest()
         plugin = _resolve_plugin(body.agent_id)
         base_dir = _resolve_dataset_dir(plugin)
@@ -995,8 +1005,15 @@ def create_app(
         _require_roles(principal, {"approver", "admin"})
         metrics = await store.acompute_approval_metrics()
         approvals = await store.alist_approvals(status=status)
+        caller_roles = {r.lower() for r in principal.roles}
+        visible_approvals = []
+        for a in approvals:
+            req_roles = {r.lower() for r in a.required_approver_roles}
+            if req_roles and not (caller_roles & req_roles):
+                continue
+            visible_approvals.append(a.model_dump(mode="json"))
         return {
-            "approvals": [a.model_dump(mode="json") for a in approvals],
+            "approvals": visible_approvals,
             "metrics": metrics.model_dump(mode="json"),
             "current_actor_id": principal.user_id,
         }
@@ -1008,6 +1025,28 @@ def create_app(
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
         _require_roles(principal, {"approver", "admin"})
+        existing = await store.aget_approval(approval_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Approval record not found: {approval_id}")
+        req_approver_roles = {r.lower() for r in existing.required_approver_roles}
+        if not req_approver_roles:
+            try:
+                plugin = _resolve_plugin(existing.agent_id)
+                bundle = _load_bundle(plugin, existing.agent_version or "active")
+                tp = bundle.protected_policy.tool_policies.get(existing.tool_name)
+                if tp is not None and tp.approver_roles:
+                    req_approver_roles = {r.lower() for r in tp.approver_roles}
+            except Exception:  # noqa: BLE001
+                req_approver_roles = set()
+        caller_roles = {r.lower() for r in principal.roles}
+        if req_approver_roles and not (caller_roles & req_approver_roles):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Insufficient approver role for tool '{existing.tool_name}'. "
+                    f"Required one of: {sorted(req_approver_roles)}."
+                ),
+            )
         try:
             decided = await store.adecide_approval(
                 approval_id,
@@ -1104,7 +1143,7 @@ def create_app(
         limit: int = Query(default=50, ge=1, le=500),
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
-        _require_roles(principal, {"reviewer", "admin"})
+        _require_roles(principal, {"admin"})
         target_store = store.downstream if isinstance(store, OutboxTraceStore) else store
         if hasattr(target_store, "alist_audit_events"):
             return {"events": await target_store.alist_audit_events(limit=limit)}

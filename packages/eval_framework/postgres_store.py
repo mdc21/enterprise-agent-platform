@@ -1013,11 +1013,14 @@ class PostgresTraceStore(TraceStore):
             }
         )
         async with self._connection() as conn:
-            await conn.execute(
+            cur = await conn.execute(
                 "UPDATE approvals SET status = %s, decided_at = %s, decided_by = %s, "
-                "payload_json = %s::jsonb WHERE tenant_id = %s AND approval_id = %s",
+                "payload_json = %s::jsonb WHERE tenant_id = %s AND approval_id = %s AND status = 'pending'",
                 (decision, now_iso, approver_id, updated.model_dump_json(), self.tenant_id, approval_id),
             )
+            if cur.rowcount == 0:
+                await conn.rollback()
+                raise ValueError(f"Approval '{approval_id}' was already decided concurrently.")
             await conn.commit()
         await self.alog_audit_event(
             f"hitl_approval_{decision}",

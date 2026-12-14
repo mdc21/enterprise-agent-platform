@@ -364,12 +364,18 @@ class OnlineGateMiddleware:
             expires_at = (
                 datetime.now(timezone.utc) + timedelta(seconds=self.approval_ttl_seconds)
             ).isoformat()
+            req_approver_roles = list(
+                policy.get("approver_roles")
+                or (policy.get("policy_limits") or {}).get("approver_roles")
+                or []
+            )
             approval = HITLApprovalRecord(
                 trace_id=bundle.trace_id,
                 agent_id=bundle.agent_id,
                 agent_version=bundle.agent_version,
                 requester_id=bundle.user_context.user_id,
                 requester_roles=list(bundle.user_context.roles),
+                required_approver_roles=req_approver_roles,
                 tool_name=tool_call.tool_name,
                 arguments=dict(tool_call.arguments),
                 idempotency_key=idem_key,

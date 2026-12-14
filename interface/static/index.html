@@ -282,17 +282,22 @@ function switchTab(name) {
 }
 
 async function loadHealth() {
-  const h = await apiFetch("/api/health");
-  document.getElementById("kpiTraces").textContent = h.traces_count ?? "-";
-  document.getElementById("kpiDegraded").textContent = h.degraded_traces_count ?? "-";
-  document.getElementById("kpiVErr").textContent = h.verifier_error_traces_count ?? "-";
-  document.getElementById("kpiApprovals").textContent = h.pending_approvals ?? "-";
-  document.getElementById("kpiCalibrations").textContent = h.pending_calibrations ?? "-";
-  document.getElementById("kpiRegressions").textContent = h.pending_regressions ?? "-";
-  const sel = document.getElementById("diffAgentSelect");
-  if (!sel.options.length && Array.isArray(h.registered_agents)) {
-    sel.innerHTML = h.registered_agents.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
-  }
+  await apiFetch("/api/health");
+  const token = document.getElementById("jwtToken").value.trim();
+  if (!token) return;
+  try {
+    const h = await apiFetch("/api/dashboard/counts", { headers: authHeaders(false) });
+    document.getElementById("kpiTraces").textContent = h.traces_count ?? "-";
+    document.getElementById("kpiDegraded").textContent = h.degraded_traces_count ?? "-";
+    document.getElementById("kpiVErr").textContent = h.verifier_error_traces_count ?? "-";
+    document.getElementById("kpiApprovals").textContent = h.pending_approvals ?? "-";
+    document.getElementById("kpiCalibrations").textContent = h.pending_calibrations ?? "-";
+    document.getElementById("kpiRegressions").textContent = h.pending_regressions ?? "-";
+    const sel = document.getElementById("diffAgentSelect");
+    if (!sel.options.length && Array.isArray(h.registered_agents)) {
+      sel.innerHTML = h.registered_agents.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+    }
+  } catch (_) {}
 }
 
 async function loadTraces(cursor) {

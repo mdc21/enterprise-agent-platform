@@ -14,7 +14,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 CURRENT_SCHEMA_VERSION = "1.0"
 SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
@@ -109,6 +109,17 @@ class VerifierSpec(BaseModel):
     activation_expression: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _reject_fail_open_pre_action(self) -> VerifierSpec:
+        if self.mode == "pre_action" and (
+            self.on_error == "fail_open" or self.on_timeout == "fail_open"
+        ):
+            raise ValueError(
+                f"Verifier '{self.verifier_id}': mode='pre_action' is unconditionally fail-closed "
+                "and cannot set on_error='fail_open' or on_timeout='fail_open' (T35-2-4)."
+            )
+        return self
+
 
 class FewShotExample(BaseModel):
     """Structured few-shot trajectory stored in prompts/few_shots.json."""
@@ -150,6 +161,7 @@ class ToolPolicyConfig(BaseModel):
     mutating: bool = False
     risk_level: Literal["low", "medium", "high"] = "low"
     required_roles: list[str] = Field(default_factory=list)
+    approver_roles: list[str] = Field(default_factory=list)
     required_params: list[str] = Field(default_factory=list)
     policy_limits: dict[str, Any] = Field(default_factory=dict)
 
@@ -238,6 +250,27 @@ class AgentBundle(BaseModel):
         if not manifest_path.exists():
             raise FileNotFoundError(f"AgentBundle manifest.yaml not found at {manifest_path}")
 
+        allowed_top = {
+            "manifest.yaml",
+            "domain_config.yaml",
+            "prompts",
+            "policy",
+            "verifiers.yaml",
+            "bundle_digests.json",
+            "audit_report.md",
+            "fixer_report.json",
+        }
+        for child in sorted(root.iterdir()):
+            if child.name.startswith("."):
+                continue
+            if child.name.startswith("checkpoint_") and child.suffix in {".jsonl", ".json"}:
+                continue
+            if child.name not in allowed_top:
+                raise ValueError(
+                    f"Unclassified bundle artifact '{child.name}' in '{root}': "
+                    "every file must belong to tunable or protected policy schema (T35-7-4)."
+                )
+
         manifest = AgentManifest.model_validate(
             migrate_manifest_dict(
                 yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
@@ -248,6 +281,15 @@ class AgentBundle(BaseModel):
         prompts: dict[str, str] = {}
         few_shots: list[FewShotExample] = []
         if prompts_dir.exists():
+            for child in sorted(prompts_dir.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir() or not (
+                    child.name.endswith(".md") or child.name == "few_shots.json"
+                ):
+                    raise ValueError(
+                        f"Unclassified file '{child.name}' inside prompts/ of '{root}' (T35-7-4)."
+                    )
             for md_file in sorted(prompts_dir.glob("*.md")):
                 prompts[md_file.name] = md_file.read_text(encoding="utf-8").strip()
             fs_path = prompts_dir / "few_shots.json"
@@ -264,6 +306,15 @@ class AgentBundle(BaseModel):
 
         # Protected files under policy/ (with backward-compatible fallback to legacy top-level files)
         policy_dir = root / "policy"
+        if policy_dir.exists():
+            allowed_policy = {"verifiers.yaml", "tool_policy.yaml", "gate_policy.yaml"}
+            for child in sorted(policy_dir.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir() or child.name not in allowed_policy:
+                    raise ValueError(
+                        f"Unclassified file '{child.name}' inside policy/ of '{root}' (T35-7-4)."
+                    )
         verifiers_path = (
             policy_dir / "verifiers.yaml"
             if (policy_dir / "verifiers.yaml").exists()
@@ -290,6 +341,7 @@ class AgentBundle(BaseModel):
                     mutating=bool(schema.get("mutating", False)),
                     risk_level=schema.get("risk_level", "low"),
                     required_roles=list(schema.get("required_roles", [])),
+                    approver_roles=list(schema.get("approver_roles", [])),
                     required_params=list(schema.get("required_params", [])),
                     policy_limits=dict(schema.get("policy_limits", {})),
                 )
@@ -327,6 +379,15 @@ class AgentBundle(BaseModel):
         root = Path(target_dir)
         prompts_dir = root / "prompts"
         policy_dir = root / "policy"
+        if policy_dir.exists():
+            allowed_policy = {"verifiers.yaml", "tool_policy.yaml", "gate_policy.yaml"}
+            for child in sorted(policy_dir.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir() or child.name not in allowed_policy:
+                    raise ValueError(
+                        f"Unclassified file '{child.name}' inside policy/ of '{root}' (T35-7-4)."
+                    )
         prompts_dir.mkdir(parents=True, exist_ok=True)
         policy_dir.mkdir(parents=True, exist_ok=True)
 
@@ -513,6 +574,7 @@ class HITLApprovalRecord(BaseModel):
     agent_version: str
     requester_id: str
     requester_roles: list[str] = Field(default_factory=list)
+    required_approver_roles: list[str] = Field(default_factory=list)
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str
@@ -773,6 +835,7 @@ class PromotionDecision(BaseModel):
     validity_status: ValidityStatus = "valid"
     power_status: PowerStatus = "adequate"
     requires_human_override: bool = False
+    needs_override: bool = False
     requires_human_review: bool = False
     tampering_detected: bool = False
     judge_unverified: bool = False
@@ -863,6 +926,7 @@ class VerifierCalibrationMetrics(BaseModel):
     stream: Literal["uniform", "stratified", "overall"] = "uniform"
     n_labels: int = 0
     mae: float | None = None
+    mae_display: str = ""
     mae_ci_lower: float | None = None
     mae_ci_upper: float | None = None
     exact_match_rate: float | None = None

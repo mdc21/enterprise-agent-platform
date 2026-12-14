@@ -10,6 +10,7 @@ Run:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import tempfile
@@ -168,13 +169,16 @@ async def _run_scenario(
 
 
 async def run_baseline(
-    concurrency_levels: tuple[int, ...] = (1, 10, 25, 50),
+    concurrency_levels: tuple[int, ...] = (1, 10, 50),
     requests_per_level: int = 100,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
+    overhead_by_concurrency: dict[str, dict[str, float]] = {}
     with tempfile.TemporaryDirectory(prefix="eval_load_bench_") as tmp:
         tmp_dir = Path(tmp)
         for conc in concurrency_levels:
+            ungated_row: dict[str, Any] | None = None
+            sqlite_row: dict[str, Any] | None = None
             for mode in ("ungated", "gated_sqlite", "gated_outbox"):
                 row = await _run_scenario(
                     mode=mode,
@@ -183,13 +187,46 @@ async def run_baseline(
                     tmp_dir=tmp_dir,
                 )
                 results.append(row)
-    return {"requests_per_level": requests_per_level, "results": results}
+                if mode == "ungated":
+                    ungated_row = row
+                elif mode == "gated_sqlite":
+                    sqlite_row = row
+            if ungated_row and sqlite_row:
+                overhead_by_concurrency[str(conc)] = {
+                    "p50_overhead_ms": round(
+                        max(0.0, sqlite_row["p50_ms"] - ungated_row["p50_ms"]), 3
+                    ),
+                    "p95_overhead_ms": round(
+                        max(0.0, sqlite_row["p95_ms"] - ungated_row["p95_ms"]), 3
+                    ),
+                }
+    return {
+        "requests_per_level": requests_per_level,
+        "concurrency_levels": list(concurrency_levels),
+        "overhead_by_concurrency": overhead_by_concurrency,
+        "results": results,
+    }
 
 
-def main() -> None:
-    report = asyncio.run(run_baseline())
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Measure OnlineGateMiddleware overhead baseline.")
+    parser.add_argument("--output", default="baseline.json", help="Output JSON path (default: baseline.json)")
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 10, 50])
+    parser.add_argument("--requests", type=int, default=100)
+    args = parser.parse_args(argv)
+
+    report = asyncio.run(
+        run_baseline(
+            concurrency_levels=tuple(args.concurrency),
+            requests_per_level=args.requests,
+        )
+    )
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

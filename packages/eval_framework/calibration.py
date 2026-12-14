@@ -226,9 +226,11 @@ def _build_stream_metrics(
 
         unverified = False
         reason = ""
+        mae_display = f"{mae:.4f}" if mae is not None else "insufficient labels"
         if n_labels < min_labels:
             unverified = True
-            reason = f"too_few_labels ({n_labels} < {min_labels})"
+            mae_display = "insufficient labels"
+            reason = f"insufficient labels ({n_labels} < {min_labels})"
         elif ci_hi is not None and ci_hi > mae_tolerance:
             unverified = True
             reason = f"mae_ci_upper_exceeds_tolerance ({ci_hi:.4f} > {mae_tolerance:.2f})"
@@ -238,6 +240,7 @@ def _build_stream_metrics(
             stream=stream,
             n_labels=n_labels,
             mae=mae,
+            mae_display=mae_display,
             mae_ci_lower=ci_lo,
             mae_ci_upper=ci_hi,
             exact_match_rate=exact_rate,

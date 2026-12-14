@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import random
 import statistics
+from typing import Any
 
 from eval_framework.schemas import (
     AACalibrationRecord,
@@ -159,6 +160,8 @@ def evaluate_statistical_gate_v2(
     aa_calibration: AACalibrationRecord | None = None,
     calibration_report: CalibrationAnalyticsReport | None = None,
     bootstrap_seed: int = 42,
+    telemetry_manager: Any | None = None,
+    trace_store: Any | None = None,
 ) -> PromotionDecision:
     """Evaluate Statistical Gate v2 and return a three-outcome PromotionDecision."""
     gate_policy = baseline_bundle.protected_policy.gate_policy
@@ -358,11 +361,11 @@ def evaluate_statistical_gate_v2(
             m = calibration_report.uniform_stream.get(vid)
             if m is None:
                 judge_unverified_verifiers.append(
-                    f"{vid} (0 < {gate_policy.min_calibration_labels} human labels)"
+                    f"{vid} (insufficient labels: 0 < {gate_policy.min_calibration_labels})"
                 )
             elif m.n_labels < gate_policy.min_calibration_labels:
                 judge_unverified_verifiers.append(
-                    f"{vid} ({m.n_labels} < {gate_policy.min_calibration_labels} human labels)"
+                    f"{vid} (insufficient labels: {m.n_labels} < {gate_policy.min_calibration_labels})"
                 )
             elif (
                 m.mae_ci_upper is not None
@@ -378,11 +381,28 @@ def evaluate_statistical_gate_v2(
         if validity_status == "valid":
             validity_status = "judge_unverified"
         reasons.append(
-            f"Judge calibration unverified (INCONCLUSIVE — requires recorded human override): "
+            f"Judge calibration unverified (needs_override — requires recorded human override): "
             f"{', '.join(judge_unverified_verifiers)}."
         )
+        if telemetry_manager is not None and hasattr(telemetry_manager, "record_judge_unverified"):
+            for entry in judge_unverified_verifiers:
+                telemetry_manager.record_judge_unverified(
+                    agent_version=candidate_bundle.manifest.version,
+                    verifier_id=entry.split(" ", 1)[0],
+                    reason=entry,
+                )
+        if trace_store is not None and hasattr(trace_store, "log_audit_event"):
+            trace_store.log_audit_event(
+                "judge_unverified_flagged",
+                {
+                    "actor_id": "statistical_gate_v2",
+                    "candidate_version": candidate_bundle.manifest.version,
+                    "verifiers": list(judge_unverified_verifiers),
+                },
+            )
 
     # 9. Final Three-Outcome Verdict: promote | reject | inconclusive
+    needs_override = bool(requires_human_override or judge_unverified)
     if tampering_detected:
         verdict: PromotionVerdict = "reject"
     elif validity_status != "valid" or power_status == "insufficient_power" or judge_unverified:
@@ -412,6 +432,7 @@ def evaluate_statistical_gate_v2(
         validity_status=validity_status,
         power_status=power_status,
         requires_human_override=requires_human_override,
+        needs_override=needs_override,
         tampering_detected=tampering_detected,
         judge_unverified=judge_unverified,
         judge_unverified_verifiers=judge_unverified_verifiers,

@@ -69,6 +69,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "security_debt: Phase 3.5 Wave 0 red tests documenting known security/fail-open defects until Wave 1 fixes them.",
+    "acceptance(id): Traceability marker linking each test to a Phase 3.5 or Phase 4 Acceptance Test Plan ID.",
 ]
 
 [tool.ruff]

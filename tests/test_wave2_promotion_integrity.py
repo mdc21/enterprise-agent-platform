@@ -679,15 +679,24 @@ def test_validation_sets_stable_hash_power_adequate_and_val_regression_promotion
     )
     client = TestClient(app)
     rev_hdr = {"Authorization": f"Bearer {issue_hs256_token(sub='rev_1', roles=['reviewer'], secret=SECRET)}"}
+    adm_hdr = {"Authorization": f"Bearer {issue_hs256_token(sub='adm_1', roles=['admin'], secret=SECRET)}"}
     review_res = client.post(
         f"/api/regressions/{cid}/review",
         headers=rev_hdr,
         json={"decision": "approved", "notes": "Approved for validation set."},
     )
     assert review_res.status_code == 200
+    assert (
+        client.post(
+            f"/api/regressions/{cid}/promote",
+            headers=rev_hdr,
+            json={"agent_id": "rag_km_agent", "split": "val"},
+        ).status_code
+        == 403
+    )
     res = client.post(
         f"/api/regressions/{cid}/promote",
-        headers=rev_hdr,
+        headers=adm_hdr,
         json={"agent_id": "rag_km_agent", "split": "val"},
     )
     assert res.status_code == 200

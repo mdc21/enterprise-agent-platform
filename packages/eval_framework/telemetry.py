@@ -28,6 +28,20 @@ logger = logging.getLogger(__name__)
 GEN_AI_SEMCONV_VERSION = "1.29.0"
 GEN_AI_SCHEMA_URL = f"https://opentelemetry.io/schemas/{GEN_AI_SEMCONV_VERSION}"
 MAX_ATTR_CHARS = 2048
+PINNED_SEMCONV_ATTRIBUTES: tuple[str, ...] = (
+    "gen_ai.semantic_convention.version",
+    "gen_ai.system",
+    "gen_ai.request.model",
+    "gen_ai.usage.total_tokens",
+    "eval.trace_id",
+    "eval.agent_id",
+    "eval.agent_version",
+    "eval.bundle_digest",
+    "eval.assurance_level",
+    "eval.score",
+    "eval.passed",
+    "eval.verifier_id",
+)
 
 
 def _parse_otlp_headers(raw: str) -> dict[str, str]:
@@ -131,6 +145,10 @@ class TelemetryManager:
         self._verifier_errors_counter: Any | None = None
         self._calibration_drift_hist: Any | None = None
         self._outbox_dropped_counter: Any | None = None
+        self._spans_dropped_counter: Any | None = None
+        self._judge_unverified_counter: Any | None = None
+        self._hitl_latency_hist: Any | None = None
+        self.spans_dropped_total: int = 0
 
         otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
         should_enable = (
@@ -223,6 +241,21 @@ class TelemetryManager:
             name="eval.outbox.dropped.total",
             description="Total outbox spool entries dropped due to capacity limits.",
             unit="1",
+        )
+        self._spans_dropped_counter = self._meter.create_counter(
+            name="eval.otel.spans_dropped.total",
+            description="Total OTel spans dropped due to unreachable exporter endpoint.",
+            unit="1",
+        )
+        self._judge_unverified_counter = self._meter.create_counter(
+            name="eval.calibration.judge_unverified.total",
+            description="Count of verifier transitions to judge_unverified status.",
+            unit="1",
+        )
+        self._hitl_latency_hist = self._meter.create_histogram(
+            name="eval.hitl.approval_latency_seconds",
+            description="Elapsed seconds between HITL approval creation and decision.",
+            unit="s",
         )
 
     @staticmethod
@@ -380,6 +413,36 @@ class TelemetryManager:
         self._outbox_dropped_counter.add(
             int(count),
             {"eval.outbox_policy": policy, "eval.outbox_reason": reason},
+        )
+
+    def record_span_dropped(self, *, count: int = 1, reason: str = "exporter_unavailable") -> None:
+        self.spans_dropped_total += int(count)
+        if not self.enabled or self._spans_dropped_counter is None:
+            return
+        self._spans_dropped_counter.add(int(count), {"eval.otel.drop_reason": reason})
+
+    def record_judge_unverified(
+        self, *, agent_version: str, verifier_id: str, reason: str = ""
+    ) -> None:
+        if not self.enabled or self._judge_unverified_counter is None:
+            return
+        self._judge_unverified_counter.add(
+            1,
+            {
+                "eval.agent_version": agent_version,
+                "eval.verifier_id": verifier_id,
+                "eval.reason": reason[:120],
+            },
+        )
+
+    def record_hitl_decision_latency(
+        self, *, tool_name: str, status: str, latency_seconds: float
+    ) -> None:
+        if not self.enabled or self._hitl_latency_hist is None:
+            return
+        self._hitl_latency_hist.record(
+            max(0.0, float(latency_seconds)),
+            {"eval.tool_name": tool_name, "eval.approval_status": status},
         )
 
     def shutdown(self) -> None:

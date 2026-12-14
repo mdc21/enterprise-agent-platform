@@ -1,6 +1,6 @@
 # Technical Design & Architecture: Enterprise Self-Healing Agentic Platform
 
-> **Scope:** As-built technical design, module contracts, data flow, tech stack, exact runtime versions, model routing, and dependencies as of **Phase 3.5 Wave 3 (Hardened)**.
+> **Scope:** As-built technical design, module contracts, data flow, tech stack, exact runtime versions, model routing, and dependencies as of **Phase 4 Complete (Waves A–E)**.
 
 ---
 
@@ -11,42 +11,45 @@ The platform is organized into **three decoupled operational planes** sharing a 
 ```mermaid
 flowchart TB
     subgraph Online["1. Online Runtime Plane (Low-Latency Synchronous)"]
-        Client["User / CLI / REST Client"] --> GW["API Gateway (interface/api.py)\nRBAC Header Resolution + Bundle Loader"]
-        GW --> Agent["Domain Agent\n(rag_km_agent | it_crm_agent)"]
-        Agent -->|"Mutating / High-Risk Tool"| Hook1["Hook 1: Pre-Action Gate\nRBAC, Params, Policy Limits"]
-        Hook1 -->|"Allow"| ToolExec["Tool Execution"]
+        Client["User / CLI / REST Client"] --> GW["API Gateway (interface/api.py)\nVerified JWT/OIDC + AgentRegistry"]
+        GW --> Agent["Domain Agent\n(rag_km | it_crm | finance_ledger)\nNative asyncio or LangGraph"]
+        Agent -->|"Mutating / High-Risk Tool"| Hook1["Hook 1: Pre-Action Gate (wrap_tools)\nRBAC, Params, Policy Limits"]
+        Hook1 -->|"Allow"| ToolExec["Tool Execution (+ idempotency_key)"]
         Hook1 -->|"Self-Correct"| Agent
-        Hook1 -->|"High-Risk / RBAC Violation"| HITL["Halt + HITL Escalation"]
+        Hook1 -->|"High-Risk / RBAC Violation"| HITL["Halt + HITL Approval Record"]
         ToolExec --> Agent
-        Agent -->|"Draft Output"| Hook2["Hook 2: Pre-Delivery Gate\nBlocking Verifiers (asyncio.gather + timeout)"]
-        Hook2 -->|"Fail & Retries Left"| Agent
+        Agent -->|"Draft Output"| Hook2["Hook 2: Pre-Delivery Gate\nFail-Closed Verifiers (asyncio.gather + timeout)"]
+        Hook2 -->|"Fail & No Committed Mutation"| Agent
         Hook2 -->|"Pass"| Deliver["Deliver Verified Output"]
-        Hook2 -->|"Retries Exhausted"| Fallback["Safe Fallback Output"]
+        Hook2 -->|"Retries Exhausted / Post-Mutation"| Fallback["Safe Fallback Output"]
     end
 
-    subgraph Async["2. Async Monitoring & Capture Plane (Non-Blocking)"]
-        Deliver --> EventBus["In-Process Asyncio Task Queue"]
-        Fallback --> EventBus
+    subgraph Async["2. Async Monitoring, Outbox & Durable Workers (Non-Blocking)"]
+        Deliver --> Outbox["OutboxTraceStore (Local WAL Spool)\n+ PIIRedactor Before Egress"]
+        Fallback --> Outbox
         HITL --> TraceStore
-        EventBus --> AsyncV["Background Verifier Workers\nActivation Checks + Cross-Model LLM Judges"]
-        AsyncV --> PII["PIIRedactor Middleware"]
-        PII --> TraceStore["SQLiteTraceStore + audit_trail.jsonl"]
-        AsyncV -->|"Reward < 0.70 or Fallback/HITL"| RegQ["Regression Candidate Queue"]
-        AsyncV -->|"10% Sample"| CalQ["Human Calibration Queue"]
+        Outbox -->|"Background Shipper"| TraceStore["SQLiteTraceStore (Default)\nor PostgresTraceStore (Multi-Tenant JSONB)"]
+        Deliver --> JobQ["DurableJobQueue (IDs Only, Zero PII)\nPostgres SKIP LOCKED | SQLite WAL"]
+        JobQ --> Worker["DurableWorker + TokenBucketRateLimiter\nCross-Model LLM Judges (Bounded Concurrency)"]
+        Worker --> TraceStore
+        Deliver --> OTel["OTel RedactingSpanProxy (semconv 1.29.0)\n-> OTLP / Langfuse + Prometheus Alerts"]
+        Worker -->|"Reward < 0.70 / Fallback / HITL"| RegQ["Regression Queue (Reviewed Promotion)"]
+        Worker -->|"Uniform + Stratified Streams"| CalQ["Blind Calibration Workbench"]
     end
 
-    subgraph Offline["3. Offline Optimization Plane (CI/CD & Six-Step Fixer Loop)"]
-        Train["Train Suite (70%)\ntrain.jsonl"] --> Bench["VarianceBenchmarkRunner\n(N=3 Trials via EnvironmentAdapter)"]
-        Val["Hidden Val Suite (30%)\nval.jsonl"] --> Bench
-        Bench --> Cluster["Failure Clustering\n(Grouped by verifier_id + trace_ids)"]
-        Cluster --> Fixer["Fixer Agent\nSchema-Validated Core + Domain Patch Tools"]
-        Fixer --> Cand["Candidate AgentBundle (vN+1)\n+ Git Branch / Unified Diff"]
+    subgraph Offline["3. Offline Optimization Plane (CI/CD & Statistical Gate v2)"]
+        Train["Train Suite (70% Stable Hash)"] --> Bench["VarianceBenchmarkRunner\n(N=3 Interleaved A/B + Checkpoints)"]
+        Val["Hidden Val Suite (30% Stable Hash)"] --> Bench
+        Bench --> Cluster["Failure Clustering\n(Delimited Untrusted Text)"]
+        Cluster --> Fixer["Fixer Agent\nPatches Tunable Files Only"]
+        Fixer --> Cand["isolated candidates/<run_id>/"]
         Cand --> Bench
-        Bench --> Gate["Promotion Gate\n+0.03 Val Gain | Zero Blocking Regression | <= +15% SLA"]
-        Gate --> Audit["versions/vN+1/audit_report.md"]
+        Bench --> Gate["Statistical Gate v2\n90% CI | A/A Noise | D2 Judge Calibration"]
+        Gate -->|"0: Promote"| Reg["VersionRegistry (active.yaml -> vN+1)"]
+        Gate -->|"2: Reject / 3: Inconclusive"| Hold["versions/ Untouched"]
     end
 
-    RegQ -.->|"Promote to Dataset"| Train
+    RegQ -.->|"Reviewed Promote"| Train
 ```
 
 ---
@@ -55,56 +58,50 @@ flowchart TB
 
 ```text
 enterprise-agent-platform/
-├── pyproject.toml                         # PEP 621 workspace config, dependencies, pytest/ruff settings
-├── docs/                                  # Living specifications & architecture documentation
-│   ├── FUNCTIONAL_SPEC.md                 # Updated Functional Spec & compliance matrix
-│   ├── TECHNICAL_DESIGN.md                # This document
-│   └── IMPLEMENTATION_SUMMARY.md          # Capabilities proof, live findings & roadmap
+├── pyproject.toml                         # PEP 621 workspace config, entry points, pytest/ruff settings
+├── Dockerfile & docker-compose.yml        # Hardened non-root containers (profiles: core, pg, workers, obs)
+├── .github/workflows/                     # Reusable T0/T1/T2 CI promotion gate & nightly A/A + drift checks
+├── infra/                                 # OTel Collector (Langfuse OTLP), Prometheus & alert rules
+├── docs/                                  # Specs, ADR-001, Onboarding Guide, Schema Migrations, Load Baseline
 ├── packages/
-│   └── eval_framework/                    # REUSABLE CORE (Standalone package: pyproject.toml, zero RAG/CRM/UI imports)
-│       ├── pyproject.toml                 # Lightweight core deps: pydantic, PyYAML, httpx, cryptography (+ [gemini] extra)
-│       ├── auth.py                        # Verified JWT/OIDC (HS256 + RS256/JWKS) auth & ^v\d+$ version validator
-│       ├── cli.py                         # Core CLI (`eval-framework verify-audit-chain`)
-│       ├── dataset_split.py               # Deterministic SHA-256 stable train/val dataset splitter
-│       ├── provenance.py                  # Bundle/dataset/judge-prompt digests & Git SHA provenance helpers
-│       ├── schemas.py                     # Canonical Pydantic v2 models + tunable/protected AgentBundle YAML/JSON I/O
-│       ├── pii_redactor.py                # Deterministic PII scrubbing middleware (traces & judge explanations)
-│       ├── trace_store.py                 # WAL SQLiteTraceStore + hash-chained audit_events + triggers + trace_revisions
-│       ├── llm_gateway.py                 # Provider-agnostic LLM router + Cross-Model Isolation + Circuit Breaker + Retry-After backoff
-│       ├── verifier_engine.py             # Fail-closed VerifierEngine, explicit on_error/on_timeout, assurance levels
-│       ├── online_gate.py                 # Structural Hook 1 (wrap_tools), HITL approvals, side-effect-safe Hook 2, bounded Stage 2
-│       ├── fixer_tools.py                 # Core Platform Tools + protected prompt-section guard + human-review tagging
-│       ├── statistical_gate.py            # Statistical Gate v2 (paired bootstrap 90% CI, A/A noise floor, 3-outcome verdicts)
-│       ├── version_registry.py            # Immutable versions/, isolated candidates/<run_id>/, active.yaml alias & rollback
-│       ├── audit.py                       # Unified diff, Git branch creation, provenance-stamped audit_report.md renderer
-│       ├── fixer_loop.py                  # Concurrent resumable VarianceBenchmarkRunner + interleaved A/B + FixerOptimizationLoop
-│       └── adapters/base.py               # EnvironmentAdapter ABC (setup, get_tools, capture_state)
+│   ├── eval_framework/                    # REUSABLE CORE (Zero domain, UI, chromadb, or langgraph imports)
+│   │   ├── pyproject.toml                 # Core deps + optional extras [gemini,postgres,otel,redis]
+│   │   ├── auth.py                        # Verified JWT/OIDC (HS256 + RS256/JWKS) auth & ^v\d+$ validator
+│   │   ├── contracts.py & contract_kit.py # Formal Protocols (AgentTurnCallback, JobQueue) + shared test kit
+│   │   ├── registry.py                    # Dynamic AgentRegistry (`eval_framework.agents` entry points)
+│   │   ├── agentctl.py & store_cli.py     # Unified `agentctl` & `eval-store` (migrate/retention/erase/verify)
+│   │   ├── schemas.py                     # Canonical Pydantic v2 models + schema_version 1.0 + tunable/protected split
+│   │   ├── pii_redactor.py                # Deterministic PII scrubbing middleware (egress, storage, telemetry)
+│   │   ├── trace_store.py                 # WAL SQLiteTraceStore + hash-chained audit_events + cursor pagination
+│   │   ├── postgres_store.py              # Async psycopg3 multi-tenant PostgresTraceStore + Alembic 0001/0002
+│   │   ├── outbox.py                      # Bounded local DurableOutboxSpool + OutboxShipper + OutboxTraceStore
+│   │   ├── job_queue.py & worker.py       # Postgres SKIP LOCKED / SQLite WAL DurableJobQueue + DLQ + DurableWorker
+│   │   ├── rate_limiter.py                # Shared (provider, model) TokenBucketRateLimiter + JudgeConcurrencyLimiter
+│   │   ├── telemetry.py                   # PII-redacting OpenTelemetry exporter (GenAI semconv 1.29.0) & metrics
+│   │   ├── calibration.py                 # Blind review serialization, dual-stream MAE CIs, weighted kappa
+│   │   ├── diff_service.py                # Side-by-side tunable diffs & read-only protected policy checks
+│   │   ├── cassettes.py & shadow.py       # Deterministic LLM cassette replay/record + Level 1 ShadowAuditor
+│   │   ├── llm_gateway.py                 # Provider-agnostic LLM router + Cross-Model Isolation + Circuit Breaker
+│   │   ├── verifier_engine.py             # Fail-closed VerifierEngine, explicit on_error/on_timeout, assurance levels
+│   │   ├── online_gate.py                 # Structural Hook 1 (wrap_tools), HITL approvals, side-effect-safe Hook 2
+│   │   ├── fixer_tools.py                 # Core patch tools + protected prompt-section guard + human-review tags
+│   │   ├── statistical_gate.py            # Statistical Gate v2 + A/A noise floor + D2 judge_unverified gate
+│   │   ├── version_registry.py            # Immutable versions/, candidates/<run_id>/, active.yaml & rollback
+│   │   ├── fixer_loop.py & audit.py       # Resumable VarianceBenchmarkRunner + FixerOptimizationLoop + audit_report.md
+│   │   └── adapters/                      # base.py (async EnvironmentAdapter) + ephemeral_sandbox.py
+│   └── eval_framework_langgraph/          # OPTIONAL LANGGRAPH ADAPTER (`[langgraph]` extra, zero core coupling)
+│       ├── tool_node.py                   # GatedToolNode on gate.wrap_tools + interrupt()
+│       ├── recorder.py                    # ExecutionBundleRecorder from callbacks
+│       ├── checkpointer.py                # ApprovalTableCheckpointer wired to TraceStore approvals
+│       └── runtime.py                     # LangGraphAgentRunner + create_langgraph_run_agent factory
 ├── agents/
-│   ├── rag_km_agent/                      # REFERENCE IMPL #1 (Interactive Read-Only RAG Agent)
-│   │   ├── config.py                      # Typed RetrievalConfig, EmbeddingDomainConfig, bundle loader
-│   │   ├── models.py                      # DocumentChunk, RetrievedChunk, Citation, RAGTrace, RAGResponse
-│   │   ├── embeddings.py                  # GeminiEmbeddingProvider (MRL + L2 norm) + LocalHash fallback
-│   │   ├── ingest.py                      # YAML frontmatter parser + section-aware overlap chunker
-│   │   ├── local_rag.py                   # LocalRAGEnvironment (ChromaDB + BM25 + RRF + RBAC) + RAGSnapshotAdapter
-│   │   ├── generator.py                   # RAGGeneratorAgent emitting canonical ExecutionBundle
-│   │   ├── cli.py                         # `rag-km` CLI (ingest, query, --gated, benchmark, fix, regressions)
-│   │   ├── verifiers/rag_verifiers.py     # 5 RAG verifiers (Citation, Grounding, Recency, Completeness, Efficiency)
-│   │   ├── fixer_plugins/retrieval_patch.py # `update_retrieval_config` schema-validated patch plugin
-│   │   ├── corpus/                        # 21 synthetic enterprise policy docs (67 chunks)
-│   │   ├── datasets/                      # train.jsonl (21), val.jsonl (9), failures.jsonl, calibration_rubric.md
-│   │   └── versions/v1/                   # Immutable AgentBundle (manifest, prompts, domain_config, verifiers)
-│   └── it_crm_agent/                      # REFERENCE IMPL #2 (Async/Batch Action-Taking IT/CRM Agent)
-│       ├── config.py                      # APIRetryPolicy, ITCRMDomainConfig, bundle loader
-│       ├── mock_api_adapter.py            # ITCRMMockAPIAdapter(EnvironmentAdapter) w/ HTTP 503 retry sim
-│       ├── agent.py                       # ITCRMAgent integrating Hook 1 Pre-Action Gate & HITL escalation
-│       ├── verifiers/crm_verifiers.py     # tool_policy_safety, state_mutation_accuracy, action_completeness
-│       ├── fixer_plugins/retry_policy_patch.py # `update_retry_policy` schema-validated patch plugin
-│       ├── datasets/                      # train.jsonl (7), val.jsonl (3)
-│       └── versions/v1/                   # Immutable AgentBundle (Async/Batch profile + tool policy limits)
+│   ├── rag_km_agent/                      # REFERENCE IMPL #1 (96 train / 30 val / 1 failures)
+│   ├── it_crm_agent/                      # REFERENCE IMPL #2 (34 train / 18 val; native + langgraph_agent.py)
+│   └── finance_ledger_agent/              # REFERENCE IMPL #3 (2 train / 3 val; EphemeralSandboxAdapter)
 ├── interface/
-│   ├── api.py                             # FastAPI Gateway (Online Gates, Traces, Regressions, Calibration)
-│   └── static/index.html                  # Zero-dependency Trace & Eval Viewer Dashboard
-└── tests/                                 # 29 automated unit + integration + e2e tests
+│   ├── api.py                             # Registry-driven FastAPI Gateway (cursor traces, calibration, HITL, diff, jobs)
+│   └── static/                            # Zero-build Control Plane UI + vendored diff_viewer.js
+└── tests/                                 # 95 automated tests across Waves 0–3 & Phase 4 Waves A–E
 ```
 
 ---
@@ -131,20 +128,22 @@ class Verifier(ABC):
     async def evaluate(self, bundle: ExecutionBundle, spec: VerifierSpec) -> VerifierResult: ...
 ```
 
-- **Timeout Fail-Safe:** In `evaluate_stage(..., enforce_blocking_timeout=True)`, non-deterministic verifiers execute under `asyncio.wait_for(..., timeout=blocking_timeout_ms / 1000.0)`. On `TimeoutError`, the verifier is marked `timed_out=True, skipped=True`, a `verifier_timeout` audit event is logged, and blocking pass/fail falls back to deterministic verifiers without crashing the user session.
+- **Timeout Fail-Safe & Fail-Closed Defaults:** In `evaluate_stage(..., enforce_blocking_timeout=True)`, non-deterministic verifiers execute under `asyncio.wait_for(..., timeout=blocking_timeout_ms / 1000.0)`. On `TimeoutError`, the verifier is marked `timed_out=True` (never silently `skipped=True`), honors `on_timeout` (`fail_closed`, `degrade`, `fail_open`), logs a `verifier_timeout` audit event, and stamps `assurance_level="failed_closed"` or `"degraded"`. Pre-action verifiers reject `fail_open` at bundle load time (`T35-2-4`).
 - **Cross-Model Isolation:** `VerifierEngine.validate_cross_model_isolation()` inspects `manifest.model_routing` before running LLM judges and raises `CrossModelIsolationError` if generator and judge share a model family (`google_gemini`, `openai_gpt`, `meta_llama`, `alibaba_qwen`, `anthropic_claude`, etc.).
 
 ### 3.3 Pluggable Environment Adapter Contract (`packages/eval_framework/adapters/base.py`)
 
 ```python
 class EnvironmentAdapter(ABC):
-    def setup(self, task_seed: dict[str, Any]) -> None: ...
-    def get_tools(self) -> dict[str, Callable[..., Any]]: ...
-    def capture_state(self) -> dict[str, Any]: ...
+    async def asetup(self, task_seed: dict[str, Any]) -> None: ...
+    async def aget_tools(self) -> dict[str, Callable[..., Any]]: ...
+    async def acapture_state(self) -> dict[str, Any]: ...  # must be side-effect-free
+    async def ateardown(self) -> None: ...
 ```
 
-- `RAGSnapshotAdapter` builds a frozen in-memory ChromaDB + BM25 index per trial with a SHA-256 corpus hash and exports call history + index stats in `capture_state()`.
-- `ITCRMMockAPIAdapter` seeds deterministic tickets/invoices and optional transient HTTP 503 failure counters, exposing REST-like tool callables and exporting all ticket/refund/MFA mutations in `capture_state()`.
+- `RAGSnapshotAdapter` builds a frozen ephemeral ChromaDB (per-trial UUID collection suffix + lock) + BM25 index per trial.
+- `ITCRMMockAPIAdapter` seeds deterministic tickets/invoices and optional transient HTTP 503 failure counters.
+- `EphemeralSandboxAdapter` provisions an isolated per-trial SQLite database (or pinned non-root Docker container) and destroys it cleanly in `ateardown()`. All adapters pass `verify_environment_adapter_contract()`.
 
 ### 3.4 Schema-Validated Fixer Tool Contract (`packages/eval_framework/fixer_tools.py`)
 
@@ -169,21 +168,19 @@ class EnvironmentAdapter(ABC):
 
 ## 4. Tech Stack, Runtime Versions & Dependencies
 
-### 4.1 Architectural Stack Status (Strict As-Built vs. Not Yet Implemented)
+### 4.1 Architectural Stack Status (Strict As-Built vs. Phase 5 Deferred)
 
-> **Important:** Only the **"As-Built (Implemented Today)"** column is currently installed and running in this repository. Items in **"Not Yet Implemented (Optional / Phase 4)"** are architectural targets from the original specification and are **not** installed in `.venv` today.
-
-| Layer | Original Spec Option | As-Built (Implemented Today) | Not Yet Implemented (Optional / Phase 4) |
+| Layer | Spec Option | As-Built (Implemented in Phase 4) | Deferred to Phase 5 |
 |---|---|---|---|
-| **Language & Schemas** | Python 3.12+ & Pydantic v2 | **Implemented:** Python `3.10.13` (3.10+ compatible) & Pydantic `2.14.4` | Python 3.12 runtime upgrade (code already 3.12-compatible) |
-| **Agent Orchestration & State** | LangGraph or PydanticAI | **Implemented (Default):** Native Python `asyncio` + Pydantic v2 state (`ExecutionBundle`, `TrajectoryStep`, `OnlineGateMiddleware`). **LangGraph and PydanticAI are NOT installed or used today.** | **Optional LangGraph adapter (Phase 4):** Pluggable wrapper so teams can choose default `asyncio` + Pydantic v2 **or** LangGraph while keeping `packages/eval_framework/` dependency-free |
-| **LLM Gateway** | LiteLLM Proxy | **Implemented:** Native async `LLMGateway` using `google-genai` + `httpx` (supports `gemini/`, `groq/`, `ollama/`, `openai/`, `anthropic/`, `openrouter/`, `mock/`). **LiteLLM Proxy is NOT installed.** | Optional external LiteLLM Proxy server via OpenAI-compatible route |
-| **API & Async Workers** | FastAPI + Celery / Temporal | **Implemented:** FastAPI `0.162.5` + Uvicorn `0.54.0` + in-process `asyncio` background tasks. **Celery, Redis, and Temporal are NOT installed.** | Durable distributed workers (Redis + Celery/ARQ or Temporal) |
-| **Trace & Eval Store** | PostgreSQL (`pgvector` + JSONB) | **Implemented:** Local `SQLiteTraceStore` (5 SQLite tables) + append-only `audit_trail.jsonl` behind `TraceStore` ABC. **PostgreSQL is NOT installed.** | `PostgresTraceStore(TraceStore)` adapter via Docker Compose |
-| **RAG Vector Store** | Qdrant or `pgvector` | **Implemented:** Local persistent ChromaDB `1.5.9` + `rank-bm25` `0.2.2`. **Qdrant and `pgvector` are NOT installed.** | Qdrant / `pgvector` backend adapter behind `LocalRAGEnvironment` |
-| **Observability & UI** | OpenTelemetry + Langfuse / Phoenix | **Implemented:** Built-in FastAPI Trace & Eval Viewer (`interface/static/index.html`) + structured `audit_trail.jsonl`. **Langfuse, Phoenix, and OTel exporters are NOT configured.** | OpenTelemetry span export + self-hosted Langfuse |
-| **Offline Sandboxing** | Docker / Testcontainers | **Implemented:** Frozen in-memory `RAGSnapshotAdapter` + deterministic `ITCRMMockAPIAdapter`. **Docker / Testcontainers sandboxing is NOT implemented.** | `EphemeralSandboxAdapter` (Docker / Testcontainers reset per trial) |
-| **CI/CD Promotion Gate** | Automated PR Gate | **Implemented locally:** `rag-km fix --git-branch` (exit code `0` promoted / `2` rejected) + `audit_report.md`. **GitHub Actions workflow is NOT added yet.** | `.github/workflows/eval_gate.yml` automated PR validation & comment bot |
+| **Language & Schemas** | Python 3.10+ & Pydantic v2 | **Implemented:** Python `3.10.13` & Pydantic `2.14.4` (`schema_version: "1.0"`) | — |
+| **Agent Orchestration & State** | Native `asyncio` or LangGraph | **Implemented:** Default native `asyncio` + Pydantic v2 **plus** separate `eval-framework-langgraph` package (`GatedToolNode`, `ExecutionBundleRecorder`, `ApprovalTableCheckpointer`, `create_langgraph_run_agent`) with zero `langgraph` imports in core | Multi-turn synthetic user simulation |
+| **LLM Gateway** | Native Router + Rate Limiting | **Implemented:** `LLMGateway` (`gemini/`, `groq/`, `ollama/`, `openai/`, `anthropic/`, `openrouter/`, `mock/`), Cross-Model Isolation, Circuit Breaker, `Retry-After` backoff, Cassette replay/record, and shared `(provider, model)` `TokenBucketRateLimiter` | Optional LiteLLM Proxy deployment |
+| **API & Durable Workers** | FastAPI + Durable Queue | **Implemented:** Registry-driven FastAPI `0.162.5` + `PostgresJobQueue` (`SKIP LOCKED`, Alembic `0002`, ADR-001) & `SQLiteJobQueue` (zero-infra default), ID-only jobs, DLQ, and checkpoint-resumable `DurableWorker` | Redis/ARQ adapter if throughput exceeds Postgres (>2k jobs/s) |
+| **Trace & Eval Store** | SQLite + PostgreSQL (`JSONB`) + Outbox | **Implemented:** `SQLiteTraceStore` (default), multi-tenant `PostgresTraceStore` (`psycopg3` + Alembic `0001` + optional `pgvector` off by default), `OutboxTraceStore` local WAL spool, `eval-store migrate sqlite-to-postgres`, retention & GDPR erasure | Audit evidence packs |
+| **RAG Vector Store** | ChromaDB / `pgvector` | **Implemented:** Local persistent ChromaDB `1.5.9` + `rank-bm25` `0.2.2` (+ optional `pgvector` schema flag) | Qdrant backend adapter |
+| **Observability & Control Plane UI** | OpenTelemetry + Zero-Build UI | **Implemented:** PII-redacted OTel `1.46.1` export (GenAI semconv `1.29.0`) to OTLP/Langfuse + Prometheus alerts, plus zero-build Control Plane UI (blind calibration, side-by-side diff, HITL inbox, cursor traces) | 3P OTel/OpenInference ingest, fault attribution |
+| **Offline Sandboxing** | Isolated per-trial reset | **Implemented:** `RAGSnapshotAdapter`, `ITCRMMockAPIAdapter`, and `EphemeralSandboxAdapter` (ephemeral SQLite DB / pinned non-root Docker) | Kubernetes / Helm charts |
+| **CI/CD Promotion Gate** | Automated PR Gate | **Implemented:** Reusable GitHub Actions `eval_gate_reusable.yml` (T0/T1/T2, fork-safe, CODEOWNERS protected-file check) + nightly A/A & drift checks | Shadow & canary traffic delivery |
 
 > **Integrating External Agents:** See [AGENT_ONBOARDING_GUIDE.md](AGENT_ONBOARDING_GUIDE.md) for the exact step-by-step contract any team (using native Python, LangGraph, PydanticAI, or custom services) needs to plug their agent into `packages/eval_framework/`.
 
@@ -228,7 +225,8 @@ class EnvironmentAdapter(ABC):
 
 ## 5. Security, Auditability & Traceability Controls
 
-1. **PII Redaction Before Persistence:** `PIIRedactor` scrubs emails, SSNs, phone numbers, 13–16 digit card numbers, and contextual salary disclosures before writing production traces, calibration items, or regression candidates—while preserving legitimate corporate policy numbers (e.g., `$750` stipend, `$400/night`). Per-category redaction counts are recorded in `audit_trail.jsonl`.
-2. **RBAC Propagation (Prototype — Hardening in Phase 3.5 Wave 1):** Downstream retrieval filters and Hook 1 Pre-Action tool checks enforce `UserContext.roles`. *Known Wave 0 defect:* `interface/api.py` currently accepts caller-supplied roles/IDs in request bodies and bare `X-User-*` headers; Phase 3.5 Wave 1 replaces this with verified bearer-token identity extraction exclusively.
-3. **Append-Only Audit Log (Hash-Chaining Planned in Phase 3.5 Wave 3):** Every persisted trace, evaluation verdict, `verifier_timeout` alert, regression capture/promotion, calibration review, rejected patch, and Fixer run appends a timestamped JSON record to `.eval_store/audit_trail.jsonl` alongside SQLite storage. *Note:* This is currently a plain append-only local file (not yet cryptographically hash-chained or WORM-enforced; hash-chaining is scheduled for Phase 3.5 Wave 3).
-4. **Trace-to-Patch Lineage:** Every `vN -> vN+1` candidate bundle writes `versions/vN+1/audit_report.md` tying every validated patch and unified diff line back to exact failing Train `trace_id`s and hidden Validation Promotion Gate metrics.
+1. **Verified JWT/OIDC Authentication & RBAC:** `TokenVerifier` extracts `user_id` and `roles` strictly from signed HS256/RS256 bearer token claims (`ConfigDict(extra="forbid")` rejects spoofed body/header fields; `PLATFORM_ENV=dev` + `PLATFORM_ALLOW_UNGATED=1` required for non-production ungated bypass). Version IDs validate against `^v\d+$`.
+2. **PII Redaction Before Storage & Egress:** `PIIRedactor` scrubs emails, SSNs, phone numbers, card numbers, and contextual salary disclosures before saving production traces, spooling to `OutboxTraceStore`, or exporting OpenTelemetry spans (`RedactingSpanProxy`). `eval_jobs` queues carry trace IDs only.
+3. **Cryptographic Hash-Chained Audit Ledger:** `audit_events` maintains a SHA-256 hash chain (`seq`, `prev_hash`, `payload_digest`, `hash`) protected by SQLite/PostgreSQL triggers and `REVOKE UPDATE, DELETE`. Storing `payload_digest` instead of raw user content allows per-user GDPR erasure and retention purges without breaking `verify-audit-chain`.
+4. **Control-Plane & Gate Integrity:** Tunable artifacts are split from protected `policy/` files (`evaluator_digest`). No UI path can bypass a rejected or tampered Statistical Gate v2 verdict; calibration drift or `"insufficient labels"` (`judge_unverified` / `needs_override`) blocks silent promotion; and all promotions, overrides, PRs, and rollbacks record `approved_by`.
+5. **Load Baseline & SLOs:** Concurrent gate overhead (`gated_sqlite` and `gated_outbox`) is measured via `scripts/benchmark_gate_overhead.py` writing `baseline.json` and documented with derived SLO targets in [LOAD_BASELINE_PHASE4.md](LOAD_BASELINE_PHASE4.md).
