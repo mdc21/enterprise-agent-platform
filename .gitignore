@@ -10,15 +10,17 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
-# Environment & secrets (never commit live keys; keep .env.example only)
+# Environment & secrets (never commit live keys; keep example templates only)
 .env
 .env.*
 !.env.example
+!.env.docker.example
 
 # Local vector stores & runtime artifacts
 agents/rag_km_agent/.chroma_db/
 agents/*/candidates/
 .eval_store/
+.eval_outbox/
 *.sqlite3
 *.db
 

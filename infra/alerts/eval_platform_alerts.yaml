@@ -1,0 +1,76 @@
+# Prometheus Alert Rules for Enterprise Agent Eval Platform (Phase 4 Wave B — B4)
+# Monitors:
+# 1. Degraded-assurance rate (online guardrails degraded or failed-closed)
+# 2. Verifier error / timeout rate (judge outages or misconfigured verifiers)
+# 3. Calibration drift (human vs. AI judge disagreement MAE)
+# 4. Outbox spool drops (downstream Postgres outage exceeding spool capacity)
+
+groups:
+  - name: eval_platform_reliability
+    interval: 30s
+    rules:
+      - alert: EvalDegradedAssuranceRateHigh
+        expr: |
+          (
+            sum(rate(eval_degraded_assurance_total[5m]))
+            /
+            clamp_min(sum(rate(eval_turns_total[5m])), 1e-6)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          component: online_gate
+        annotations:
+          summary: "Degraded-assurance rate exceeds 5% over 5 minutes"
+          description: >-
+            More than 5% of agent turns completed with degraded or failed_closed
+            assurance (current value: {{ $value | humanizePercentage }}). Check judge
+            provider health and TraceStore connectivity.
+
+      - alert: EvalVerifierErrorRateHigh
+        expr: |
+          (
+            sum by (eval_verifier_id, eval_verifier_mode) (rate(eval_verifier_errors_total[5m]))
+            /
+            clamp_min(sum by (eval_verifier_id, eval_verifier_mode) (rate(eval_verifiers_total[5m])), 1e-6)
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+          component: verifier_engine
+        annotations:
+          summary: "Verifier {{ $labels.eval_verifier_id }} error rate exceeds 2%"
+          description: >-
+            Verifier {{ $labels.eval_verifier_id }} (mode={{ $labels.eval_verifier_mode }})
+            error/timeout rate is {{ $value | humanizePercentage }} over the last 5m.
+
+      - alert: EvalCalibrationDriftHigh
+        expr: |
+          (
+            sum by (eval_verifier_id, eval_agent_version) (rate(eval_calibration_drift_mae_sum[24h]))
+            /
+            clamp_min(sum by (eval_verifier_id, eval_agent_version) (rate(eval_calibration_drift_mae_count[24h])), 1e-6)
+          ) > 0.25
+        for: 15m
+        labels:
+          severity: warning
+          component: calibration
+        annotations:
+          summary: "Human vs. AI judge calibration drift exceeds 0.25 MAE"
+          description: >-
+            Calibration MAE for verifier {{ $labels.eval_verifier_id }} on version
+            {{ $labels.eval_agent_version }} is {{ $value | printf "%.3f" }} (> 0.25).
+            Re-review calibration_rubric.md and judge prompts.
+
+      - alert: EvalOutboxSpoolDroppingEntries
+        expr: increase(eval_outbox_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: outbox
+        annotations:
+          summary: "Durable outbox spool is full and dropping records"
+          description: >-
+            Outbox spool dropped {{ $value }} entries in the last 5 minutes
+            (policy={{ $labels.eval_outbox_policy }}, reason={{ $labels.eval_outbox_reason }}).
+            Restore downstream PostgresTraceStore or raise EVAL_OUTBOX_MAX_ENTRIES.

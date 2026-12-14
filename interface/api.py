@@ -36,9 +36,11 @@ from eval_framework.auth import (
 )
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
+from eval_framework.outbox import OutboxTraceStore
 from eval_framework.registry import AgentPlugin, AgentRegistry
 from eval_framework.schemas import AgentBundle, HITLApprovalRecord
-from eval_framework.trace_store import SQLiteTraceStore
+from eval_framework.store_cli import build_trace_store_from_env
+from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
 from eval_framework.version_registry import VersionRegistry
 
@@ -169,7 +171,7 @@ class ApprovalDecisionRequest(BaseModel):
 
 def create_app(
     *,
-    trace_store: SQLiteTraceStore | None = None,
+    trace_store: TraceStore | None = None,
     llm_gateway: LLMGateway | None = None,
     rag_env: Any | None = None,
     rag_bundle_override: Any | None = None,
@@ -186,12 +188,17 @@ def create_app(
     load_dotenv()
 
     stage2_tasks: set[asyncio.Task[Any]] = set()
+    store = trace_store or build_trace_store_from_env()
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        if isinstance(store, OutboxTraceStore):
+            store.start_shipper()
         yield
         if stage2_tasks:
             await asyncio.gather(*list(stage2_tasks), return_exceptions=True)
+        if isinstance(store, OutboxTraceStore):
+            await store.stop_shipper(drain_timeout_seconds=5.0)
 
     app = FastAPI(
         title="Enterprise Self-Healing Agentic Platform Gateway",
@@ -201,7 +208,6 @@ def create_app(
     )
     app.state.stage2_tasks = stage2_tasks
 
-    store = trace_store or SQLiteTraceStore(os.getenv("EVAL_STORE_DIR", ".eval_store"))
     gateway = llm_gateway or LLMGateway()
     verifier = token_verifier or TokenVerifier()
     registry = agent_registry or AgentRegistry()
@@ -358,17 +364,30 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {
+        store_dir_val = getattr(store, "store_dir", None)
+        if store_dir_val is None and isinstance(store, OutboxTraceStore):
+            store_dir_val = getattr(store.downstream, "store_dir", None)
+        payload: dict[str, Any] = {
             "status": "ok",
-            "store_dir": str(store.store_dir),
+            "store_backend": type(store).__name__,
+            "store_dir": str(store_dir_val) if store_dir_val is not None else "",
             "registered_agents": registry.list_ids(),
-            "traces_count": len(await store.alist_traces(limit=1000)),
-            "pending_regressions": len(
-                await store.alist_regression_candidates(include_promoted=False)
-            ),
-            "pending_calibrations": len(await store.alist_calibration_items(status="pending")),
-            "pending_approvals": len(await store.alist_approvals(status="pending")),
         }
+        if isinstance(store, OutboxTraceStore):
+            payload["outbox"] = store.outbox_stats().model_dump(mode="json")
+        try:
+            payload["traces_count"] = len(await store.alist_traces(limit=1000))
+            payload["pending_regressions"] = len(
+                await store.alist_regression_candidates(include_promoted=False)
+            )
+            payload["pending_calibrations"] = len(
+                await store.alist_calibration_items(status="pending")
+            )
+            payload["pending_approvals"] = len(await store.alist_approvals(status="pending"))
+        except Exception as exc:  # noqa: BLE001 - health stays responsive during store outage
+            payload["status"] = "degraded"
+            payload["store_error"] = str(exc)
+        return payload
 
     @app.get("/api/agents")
     async def list_agents(
@@ -730,9 +749,13 @@ def create_app(
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
         _require_roles(principal, {"reviewer", "admin"})
-        if not store.audit_log_path.exists():
+        target_store = store.downstream if isinstance(store, OutboxTraceStore) else store
+        if hasattr(target_store, "alist_audit_events"):
+            return {"events": await target_store.alist_audit_events(limit=limit)}
+        audit_log_path = getattr(target_store, "audit_log_path", None)
+        if audit_log_path is None or not audit_log_path.exists():
             return {"events": []}
-        lines = store.audit_log_path.read_text(encoding="utf-8").splitlines()
+        lines = audit_log_path.read_text(encoding="utf-8").splitlines()
         events = [json.loads(line) for line in lines[-limit:] if line.strip()]
         events.reverse()
         return {"events": events}

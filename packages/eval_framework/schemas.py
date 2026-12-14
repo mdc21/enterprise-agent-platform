@@ -580,6 +580,51 @@ class AuditChainVerification(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class RetentionPolicy(BaseModel):
+    """Per-environment data retention windows in days (audit_events are never purged)."""
+
+    production_days: int = Field(default=90, ge=1, le=3650)
+    offline_eval_days: int = Field(default=30, ge=1, le=3650)
+    staging_days: int = Field(default=14, ge=1, le=3650)
+
+
+class RetentionReport(BaseModel):
+    """Summary of expired operational records purged by retention policy."""
+
+    traces_purged: int = 0
+    evaluations_purged: int = 0
+    regressions_purged: int = 0
+    calibrations_purged: int = 0
+    executed_at: str = Field(default_factory=utc_now_iso)
+
+
+class ErasureReport(BaseModel):
+    """Summary of per-user GDPR erasure (preserves hash-chained audit_events intact)."""
+
+    user_id_hash: str
+    traces_erased: int = 0
+    evaluations_erased: int = 0
+    regressions_erased: int = 0
+    calibrations_erased: int = 0
+    audit_chain_intact: bool = True
+    executed_at: str = Field(default_factory=utc_now_iso)
+
+
+class MigrationReport(BaseModel):
+    """Summary of SQLite -> Postgres store migration including end-to-end chain verification."""
+
+    tenant_id: str = "default"
+    trace_revisions_migrated: int = 0
+    evaluations_migrated: int = 0
+    regressions_migrated: int = 0
+    calibrations_migrated: int = 0
+    calibration_reviews_migrated: int = 0
+    approvals_migrated: int = 0
+    aa_calibrations_migrated: int = 0
+    audit_events_migrated: int = 0
+    target_chain_valid: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Offline Benchmark & Fixer Loop Schemas
 # ---------------------------------------------------------------------------

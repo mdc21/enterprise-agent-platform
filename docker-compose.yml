@@ -1,0 +1,226 @@
+# Enterprise Agent Eval Platform — Hardened Docker Compose Stack (Phase 4 Wave B — B5)
+# Profiles:
+#   core    : Zero-infra SQLite FastAPI Gateway (default local container mode)
+#   pg      : PostgreSQL 16 + Alembic migrations + Gateway backed by Postgres + Durable Outbox
+#   workers : Redis 7 + dedicated outbox/async worker service
+#   obs     : OpenTelemetry Collector (OTLP -> Langfuse + Prometheus) + Prometheus Alerting
+#
+# Examples:
+#   docker compose --profile core up
+#   docker compose --profile pg up
+#   docker compose --profile pg --profile workers --profile obs up
+
+x-env-files: &default-env-files
+  - path: ./.env.docker.example
+    required: true
+  - path: ./.env.docker
+    required: false
+
+services:
+  # ------------------------------------------------------------------
+  # Profile: core (Zero-infra SQLite gateway)
+  # ------------------------------------------------------------------
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: enterprise-agent-platform:0.4.0
+    profiles: ["core"]
+    user: "10001:10001"
+    env_file: *default-env-files
+    environment:
+      EVAL_STORE_BACKEND: sqlite
+      EVAL_STORE_DIR: /data/eval_store
+      EVAL_OUTBOX_ENABLED: "false"
+    ports:
+      - "8000:8000"
+    volumes:
+      - eval_sqlite_data:/data/eval_store
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ------------------------------------------------------------------
+  # Profile: pg (PostgreSQL + Alembic + Postgres-backed Gateway + Outbox)
+  # ------------------------------------------------------------------
+  postgres:
+    image: postgres:16.6-alpine
+    profiles: ["pg"]
+    user: "70:70"
+    env_file: *default-env-files
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-eval_user} -d $${POSTGRES_DB:-eval_platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  alembic-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: enterprise-agent-platform:0.4.0
+    profiles: ["pg"]
+    user: "10001:10001"
+    env_file: *default-env-files
+    environment:
+      EVAL_STORE_BACKEND: postgres
+    command: ["alembic", "-c", "packages/eval_framework/migrations/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  gateway-pg:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: enterprise-agent-platform:0.4.0
+    profiles: ["pg"]
+    user: "10001:10001"
+    env_file: *default-env-files
+    environment:
+      EVAL_STORE_BACKEND: postgres
+      EVAL_OUTBOX_ENABLED: "true"
+      EVAL_OUTBOX_DIR: /data/eval_outbox
+    ports:
+      - "8000:8000"
+    volumes:
+      - eval_outbox_data:/data/eval_outbox
+    depends_on:
+      postgres:
+        condition: service_healthy
+      alembic-migrate:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ------------------------------------------------------------------
+  # Profile: workers (Redis + background outbox/async worker)
+  # ------------------------------------------------------------------
+  redis:
+    image: redis:7.4.2-alpine
+    profiles: ["workers"]
+    user: "999:999"
+    env_file: *default-env-files
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redis_data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  outbox-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: enterprise-agent-platform:0.4.0
+    profiles: ["workers"]
+    user: "10001:10001"
+    env_file: *default-env-files
+    environment:
+      EVAL_OUTBOX_ENABLED: "true"
+      EVAL_OUTBOX_DIR: /data/eval_outbox
+    command:
+      - python
+      - -c
+      - |
+        import asyncio
+        from eval_framework.outbox import OutboxTraceStore
+        from eval_framework.store_cli import build_trace_store_from_env
+        async def run():
+            store = build_trace_store_from_env()
+            if isinstance(store, OutboxTraceStore):
+                store.start_shipper()
+            while True:
+                await asyncio.sleep(5)
+        asyncio.run(run())
+    volumes:
+      - eval_outbox_data:/data/eval_outbox
+    depends_on:
+      redis:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib; assert pathlib.Path('/data/eval_outbox').exists()"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  # ------------------------------------------------------------------
+  # Profile: obs (OpenTelemetry Collector + Prometheus Alerting)
+  # ------------------------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    profiles: ["obs"]
+    user: "10001:10001"
+    env_file: *default-env-files
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8889:8889"
+    volumes:
+      - ./infra/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/otelcol-contrib", "--version"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["obs"]
+    user: "65534:65534"
+    env_file: *default-env-files
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/alerts/eval_platform_alerts.yaml:/etc/prometheus/alerts/eval_platform_alerts.yaml:ro
+      - prom_data:/prometheus
+    depends_on:
+      otel-collector:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  eval_sqlite_data:
+  eval_outbox_data:
+  pg_data:
+  redis_data:
+  prom_data:

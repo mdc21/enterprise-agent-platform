@@ -35,6 +35,7 @@ from eval_framework.schemas import (
     VerifierResult,
     VerifierSpec,
 )
+from eval_framework.telemetry import get_telemetry
 from eval_framework.trace_store import TraceStore
 
 logger = logging.getLogger(__name__)
@@ -161,69 +162,152 @@ class VerifierEngine:
             )
 
         t0 = time.perf_counter()
-        try:
-            coro = verifier.evaluate(bundle, spec)
-            if timeout_seconds is not None and spec.kind != "deterministic":
-                result = await asyncio.wait_for(coro, timeout=timeout_seconds)
-            else:
-                result = await coro
+        tel = get_telemetry()
+        with tel.start_span(
+            f"eval.verifier.{spec.verifier_id}",
+            {
+                "eval.trace_id": bundle.trace_id,
+                "eval.verifier_id": spec.verifier_id,
+                "eval.verifier_mode": spec.mode,
+                "eval.verifier_kind": spec.kind,
+            },
+        ) as v_span:
+            try:
+                coro = verifier.evaluate(bundle, spec)
+                if timeout_seconds is not None and spec.kind != "deterministic":
+                    result = await asyncio.wait_for(coro, timeout=timeout_seconds)
+                else:
+                    result = await coro
 
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            score = max(0.0, min(1.0, float(result.score)))
-            passed = bool(result.passed and score >= spec.threshold)
-            reason_code = result.reason_code or ("OK" if passed else "VERIFICATION_FAILED")
-            normalized = result.model_copy(
-                update={
-                    "mode": spec.mode,
-                    "score": round(score, 4),
-                    "passed": passed,
-                    "reason_code": reason_code,
-                    "weight": spec.weight,
-                    "threshold": spec.threshold,
-                    "latency_ms": round(result.latency_ms or elapsed_ms, 2),
-                }
-            )
-            return normalized, alerts, degraded_reasons
-
-        except asyncio.TimeoutError:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            fail_mode = self._effective_fail_mode(spec, spec.on_timeout)
-            alert = f"verifier_timeout:{spec.verifier_id}"
-            alerts.append(alert)
-
-            if self.trace_store is not None:
-                self.trace_store.log_audit_event(
-                    "verifier_timeout",
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                score = max(0.0, min(1.0, float(result.score)))
+                passed = bool(result.passed and score >= spec.threshold)
+                reason_code = result.reason_code or ("OK" if passed else "VERIFICATION_FAILED")
+                normalized = result.model_copy(
+                    update={
+                        "mode": spec.mode,
+                        "score": round(score, 4),
+                        "passed": passed,
+                        "reason_code": reason_code,
+                        "weight": spec.weight,
+                        "threshold": spec.threshold,
+                        "latency_ms": round(result.latency_ms or elapsed_ms, 2),
+                    }
+                )
+                v_span.set_attributes(
                     {
-                        "trace_id": bundle.trace_id,
-                        "verifier_id": spec.verifier_id,
-                        "fail_mode": fail_mode,
-                        "timeout_ms": round((timeout_seconds or 0.0) * 1000.0, 1),
-                        "elapsed_ms": round(elapsed_ms, 2),
-                    },
+                        "eval.score": normalized.score,
+                        "eval.passed": normalized.passed,
+                        "eval.errored": False,
+                        "eval.assurance_level": "full",
+                        "eval.reason_code": normalized.reason_code,
+                        "eval.explanation": normalized.explanation,
+                    }
+                )
+                tel.record_verifier(
+                    verifier_id=spec.verifier_id,
+                    mode=spec.mode,
+                    passed=normalized.passed,
+                    errored=False,
+                    reason_code=normalized.reason_code,
+                )
+                return normalized, alerts, degraded_reasons
+
+            except asyncio.TimeoutError:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                fail_mode = self._effective_fail_mode(spec, spec.on_timeout)
+                alert = f"verifier_timeout:{spec.verifier_id}"
+                alerts.append(alert)
+
+                if self.trace_store is not None:
+                    self.trace_store.log_audit_event(
+                        "verifier_timeout",
+                        {
+                            "trace_id": bundle.trace_id,
+                            "verifier_id": spec.verifier_id,
+                            "fail_mode": fail_mode,
+                            "timeout_ms": round((timeout_seconds or 0.0) * 1000.0, 1),
+                            "elapsed_ms": round(elapsed_ms, 2),
+                        },
+                    )
+
+                tel.record_verifier(
+                    verifier_id=spec.verifier_id,
+                    mode=spec.mode,
+                    passed=(fail_mode != "fail_closed"),
+                    errored=True,
+                    reason_code="VERIFIER_TIMEOUT",
                 )
 
-            if fail_mode == "fail_closed":
+                if fail_mode == "fail_closed":
+                    v_span.set_attributes(
+                        {
+                            "eval.score": 0.0,
+                            "eval.passed": False,
+                            "eval.errored": True,
+                            "eval.assurance_level": "failed_closed",
+                            "eval.reason_code": "VERIFIER_TIMEOUT",
+                        }
+                    )
+                    logger.warning(
+                        "Verifier %s timed out after %.1fms (fail_closed).",
+                        spec.verifier_id,
+                        elapsed_ms,
+                    )
+                    return (
+                        VerifierResult(
+                            verifier_id=spec.verifier_id,
+                            mode=spec.mode,
+                            score=0.0,
+                            passed=False,
+                            explanation=(
+                                f"verifier_timeout (fail_closed): exceeded "
+                                f"{int((timeout_seconds or 0) * 1000)}ms budget."
+                            ),
+                            reason_code="VERIFIER_TIMEOUT",
+                            latency_ms=round(elapsed_ms, 2),
+                            skipped=False,
+                            timed_out=True,
+                            errored=True,
+                            weight=spec.weight,
+                            threshold=spec.threshold,
+                        ),
+                        alerts,
+                        degraded_reasons,
+                    )
+
+                # Explicit degrade or fail_open path: visibly record degraded assurance
+                degraded_reasons.append(f"verifier_timeout:{spec.verifier_id}:{fail_mode}")
+                v_span.set_attributes(
+                    {
+                        "eval.score": 0.0,
+                        "eval.passed": True,
+                        "eval.errored": True,
+                        "eval.assurance_level": "degraded",
+                        "eval.reason_code": "VERIFIER_TIMEOUT",
+                    }
+                )
                 logger.warning(
-                    "Verifier %s timed out after %.1fms (fail_closed).",
+                    "Verifier %s timed out after %.1fms (%s); recording degraded assurance.",
                     spec.verifier_id,
                     elapsed_ms,
+                    fail_mode,
                 )
                 return (
                     VerifierResult(
                         verifier_id=spec.verifier_id,
                         mode=spec.mode,
                         score=0.0,
-                        passed=False,
+                        passed=True,
                         explanation=(
-                            f"verifier_timeout (fail_closed): exceeded "
-                            f"{int((timeout_seconds or 0) * 1000)}ms budget."
+                            f"verifier_timeout ({fail_mode}): exceeded "
+                            f"{int((timeout_seconds or 0) * 1000)}ms budget; fell back to deterministic checks."
                         ),
                         reason_code="VERIFIER_TIMEOUT",
                         latency_ms=round(elapsed_ms, 2),
-                        skipped=False,
+                        skipped=True,
                         timed_out=True,
-                        errored=True,
+                        errored=False,
                         weight=spec.weight,
                         threshold=spec.threshold,
                     ),
@@ -231,68 +315,85 @@ class VerifierEngine:
                     degraded_reasons,
                 )
 
-            # Explicit degrade or fail_open path: visibly record degraded assurance
-            degraded_reasons.append(f"verifier_timeout:{spec.verifier_id}:{fail_mode}")
-            logger.warning(
-                "Verifier %s timed out after %.1fms (%s); recording degraded assurance.",
-                spec.verifier_id,
-                elapsed_ms,
-                fail_mode,
-            )
-            return (
-                VerifierResult(
-                    verifier_id=spec.verifier_id,
-                    mode=spec.mode,
-                    score=0.0,
-                    passed=True,
-                    explanation=(
-                        f"verifier_timeout ({fail_mode}): exceeded "
-                        f"{int((timeout_seconds or 0) * 1000)}ms budget; fell back to deterministic checks."
-                    ),
-                    reason_code="VERIFIER_TIMEOUT",
-                    latency_ms=round(elapsed_ms, 2),
-                    skipped=True,
-                    timed_out=True,
-                    errored=False,
-                    weight=spec.weight,
-                    threshold=spec.threshold,
-                ),
-                alerts,
-                degraded_reasons,
-            )
-
-        except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            fail_mode = self._effective_fail_mode(spec, spec.on_error)
-            is_circuit = isinstance(exc, CircuitOpenError)
-            reason_code = "CIRCUIT_OPEN" if is_circuit else "VERIFIER_ERROR"
-            alert = f"{'circuit_open' if is_circuit else 'verifier_error'}:{spec.verifier_id}"
-            alerts.append(alert)
-            logger.exception("Verifier %s raised an unexpected error (%s)", spec.verifier_id, fail_mode)
-
-            if self.trace_store is not None:
-                self.trace_store.log_audit_event(
-                    "verifier_error",
-                    {
-                        "trace_id": bundle.trace_id,
-                        "verifier_id": spec.verifier_id,
-                        "fail_mode": fail_mode,
-                        "reason_code": reason_code,
-                        "error": str(exc),
-                    },
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                fail_mode = self._effective_fail_mode(spec, spec.on_error)
+                is_circuit = isinstance(exc, CircuitOpenError)
+                reason_code = "CIRCUIT_OPEN" if is_circuit else "VERIFIER_ERROR"
+                alert = f"{'circuit_open' if is_circuit else 'verifier_error'}:{spec.verifier_id}"
+                alerts.append(alert)
+                logger.exception(
+                    "Verifier %s raised an unexpected error (%s)", spec.verifier_id, fail_mode
                 )
 
-            if fail_mode == "fail_closed":
+                if self.trace_store is not None:
+                    self.trace_store.log_audit_event(
+                        "verifier_error",
+                        {
+                            "trace_id": bundle.trace_id,
+                            "verifier_id": spec.verifier_id,
+                            "fail_mode": fail_mode,
+                            "reason_code": reason_code,
+                            "error": str(exc),
+                        },
+                    )
+
+                tel.record_verifier(
+                    verifier_id=spec.verifier_id,
+                    mode=spec.mode,
+                    passed=(fail_mode != "fail_closed"),
+                    errored=True,
+                    reason_code=reason_code,
+                )
+
+                if fail_mode == "fail_closed":
+                    v_span.set_attributes(
+                        {
+                            "eval.score": 0.0,
+                            "eval.passed": False,
+                            "eval.errored": True,
+                            "eval.assurance_level": "failed_closed",
+                            "eval.reason_code": reason_code,
+                        }
+                    )
+                    return (
+                        VerifierResult(
+                            verifier_id=spec.verifier_id,
+                            mode=spec.mode,
+                            score=0.0,
+                            passed=False,
+                            explanation=f"Verifier error ({type(exc).__name__}, fail_closed): {exc}",
+                            reason_code=reason_code,
+                            latency_ms=round(elapsed_ms, 2),
+                            skipped=False,
+                            errored=True,
+                            weight=spec.weight,
+                            threshold=spec.threshold,
+                        ),
+                        alerts,
+                        degraded_reasons,
+                    )
+
+                degraded_reasons.append(f"{reason_code.lower()}:{spec.verifier_id}:{fail_mode}")
+                v_span.set_attributes(
+                    {
+                        "eval.score": 0.0,
+                        "eval.passed": True,
+                        "eval.errored": True,
+                        "eval.assurance_level": "degraded",
+                        "eval.reason_code": reason_code,
+                    }
+                )
                 return (
                     VerifierResult(
                         verifier_id=spec.verifier_id,
                         mode=spec.mode,
                         score=0.0,
-                        passed=False,
-                        explanation=f"Verifier error ({type(exc).__name__}, fail_closed): {exc}",
+                        passed=True,
+                        explanation=f"Verifier error ({type(exc).__name__}, {fail_mode}): {exc}",
                         reason_code=reason_code,
                         latency_ms=round(elapsed_ms, 2),
-                        skipped=False,
+                        skipped=True,
                         errored=True,
                         weight=spec.weight,
                         threshold=spec.threshold,
@@ -300,25 +401,6 @@ class VerifierEngine:
                     alerts,
                     degraded_reasons,
                 )
-
-            degraded_reasons.append(f"{reason_code.lower()}:{spec.verifier_id}:{fail_mode}")
-            return (
-                VerifierResult(
-                    verifier_id=spec.verifier_id,
-                    mode=spec.mode,
-                    score=0.0,
-                    passed=True,
-                    explanation=f"Verifier error ({type(exc).__name__}, {fail_mode}): {exc}",
-                    reason_code=reason_code,
-                    latency_ms=round(elapsed_ms, 2),
-                    skipped=True,
-                    errored=True,
-                    weight=spec.weight,
-                    threshold=spec.threshold,
-                ),
-                alerts,
-                degraded_reasons,
-            )
 
     async def evaluate_stage(
         self,

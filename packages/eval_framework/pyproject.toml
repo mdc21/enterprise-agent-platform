@@ -18,6 +18,21 @@ dependencies = [
 gemini = [
     "google-genai>=1.10.0",
 ]
+postgres = [
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+    "alembic>=1.14.0",
+    "sqlalchemy>=2.0.0",
+]
+otel = [
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.27.0",
+]
+redis = [
+    "redis>=5.0.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
@@ -27,6 +42,7 @@ dev = [
 [project.scripts]
 eval-framework = "eval_framework.cli:main"
 agentctl = "eval_framework.agentctl:main"
+eval-store = "eval_framework.store_cli:main"
 
 [tool.setuptools]
 packages = [

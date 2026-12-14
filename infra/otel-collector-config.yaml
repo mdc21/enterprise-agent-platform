@@ -1,0 +1,41 @@
+# OpenTelemetry Collector Config (Phase 4 Wave B — B4/B5)
+# Receives PII-redacted OTLP spans & metrics from eval_framework and fans out:
+# - Traces -> Langfuse OTLP endpoint (configured via LANGFUSE_OTLP_ENDPOINT / LANGFUSE_AUTH_HEADER)
+# - Metrics -> Prometheus scrape endpoint on :8889 for alerting rules
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+  batch:
+    timeout: 2s
+    send_batch_size: 256
+
+exporters:
+  debug:
+    verbosity: basic
+  prometheus:
+    endpoint: 0.0.0.0:8889
+  otlphttp/langfuse:
+    endpoint: "${env:LANGFUSE_OTLP_ENDPOINT}"
+    headers:
+      Authorization: "${env:LANGFUSE_AUTH_HEADER}"
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug, otlphttp/langfuse]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]

@@ -36,6 +36,7 @@ from eval_framework.schemas import (
     TrajectoryStep,
     VerifierResult,
 )
+from eval_framework.telemetry import get_telemetry
 from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
 
@@ -244,6 +245,43 @@ class OnlineGateMiddleware:
         agent_bundle: AgentBundle,
     ) -> PreActionDecision:
         """Intercept mutating or medium/high-risk tool calls before execution."""
+        tel = get_telemetry()
+        with tel.start_span(
+            "eval.gate.pre_action",
+            {
+                "eval.trace_id": bundle.trace_id,
+                "eval.agent_id": bundle.agent_id,
+                "eval.agent_version": bundle.agent_version,
+                "gen_ai.tool.name": tool_call.tool_name,
+                "gen_ai.tool.arguments": tool_call.arguments,
+            },
+        ) as span:
+            decision = await self._check_pre_action_inner(bundle, tool_call, agent_bundle)
+            span.set_attributes(
+                {
+                    "eval.decision": decision.action,
+                    "eval.reason_code": decision.reason_code,
+                    "eval.score": (
+                        decision.eval_record.cumulative_reward
+                        if decision.eval_record is not None
+                        else 1.0
+                    ),
+                    "eval.assurance_level": (
+                        decision.eval_record.assurance_level
+                        if decision.eval_record is not None
+                        else bundle.assurance_level
+                    ),
+                }
+            )
+            return decision
+
+    async def _check_pre_action_inner(
+        self,
+        bundle: ExecutionBundle,
+        tool_call: ToolCallRecord,
+        agent_bundle: AgentBundle,
+    ) -> PreActionDecision:
+        """Inner Hook 1 Pre-Action logic wrapped by the OTel pre_action span."""
         policy = _resolve_tool_policy(tool_call.tool_name, agent_bundle)
         mutating = bool(policy.get("mutating", tool_call.mutating))
         risk_level = policy.get("risk_level", tool_call.risk_level)
@@ -416,35 +454,49 @@ class OnlineGateMiddleware:
                     raise ToolExecutionBlockedError(decision)
 
                 t0 = time.perf_counter()
-                try:
-                    result = _invoke_with_optional_idempotency(_fn, kwargs, idem_key)
-                    if inspect.isawaitable(result):
-                        result = await result
-                    record.output = result
-                    record.reason_code = "OK"
-                    record.latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    exec_bundle.tool_calls.append(record)
-                    exec_bundle.trajectory.append(
-                        TrajectoryStep(
-                            step_index=len(exec_bundle.trajectory),
-                            kind="tool_result",
-                            content={"tool_name": _name, "output": result},
+                tel = get_telemetry()
+                with tel.start_span(
+                    "gen_ai.execute_tool",
+                    {
+                        "gen_ai.operation.name": "execute_tool",
+                        "gen_ai.tool.name": _name,
+                        "gen_ai.tool.call.id": idem_key,
+                        "gen_ai.tool.arguments": kwargs,
+                        "eval.trace_id": exec_bundle.trace_id,
+                        "eval.tool.mutating": record.mutating,
+                    },
+                ) as tool_span:
+                    try:
+                        result = _invoke_with_optional_idempotency(_fn, kwargs, idem_key)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        record.output = result
+                        record.reason_code = "OK"
+                        record.latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        tool_span.set_attribute("eval.tool.output", result)
+                        tool_span.set_attribute("eval.tool.latency_ms", record.latency_ms)
+                        exec_bundle.tool_calls.append(record)
+                        exec_bundle.trajectory.append(
+                            TrajectoryStep(
+                                step_index=len(exec_bundle.trajectory),
+                                kind="tool_result",
+                                content={"tool_name": _name, "output": result},
+                            )
                         )
-                    )
-                    return result
-                except Exception as exc:
-                    record.error = str(exc)
-                    record.reason_code = "TOOL_EXECUTION_ERROR"
-                    record.latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    exec_bundle.tool_calls.append(record)
-                    exec_bundle.trajectory.append(
-                        TrajectoryStep(
-                            step_index=len(exec_bundle.trajectory),
-                            kind="tool_result",
-                            content={"tool_name": _name, "error": str(exc)},
+                        return result
+                    except Exception as exc:
+                        record.error = str(exc)
+                        record.reason_code = "TOOL_EXECUTION_ERROR"
+                        record.latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        exec_bundle.tool_calls.append(record)
+                        exec_bundle.trajectory.append(
+                            TrajectoryStep(
+                                step_index=len(exec_bundle.trajectory),
+                                kind="tool_result",
+                                content={"tool_name": _name, "error": str(exc)},
+                            )
                         )
-                    )
-                    raise
+                        raise
 
             wrapped[tool_name] = _guarded
 
@@ -469,23 +521,82 @@ class OnlineGateMiddleware:
         schedule_async_grading: bool = True,
     ) -> OnlineGateOutcome:
         """Run agent turn, enforce Hook 2 Pre-Delivery Gate + side-effect-safe retries."""
+        tel = get_telemetry()
+        with tel.start_span(
+            "agent.turn",
+            {
+                "eval.agent_id": agent_bundle.manifest.agent_id,
+                "eval.agent_version": agent_bundle.manifest.version,
+                "gen_ai.input.preview": task_input[:512],
+            },
+        ) as turn_span:
+            outcome = await self._execute_with_gates_inner(
+                task_input=task_input,
+                agent_bundle=agent_bundle,
+                run_agent=run_agent,
+                schedule_async_grading=schedule_async_grading,
+            )
+            turn_span.set_attributes(
+                {
+                    "eval.trace_id": outcome.bundle.trace_id,
+                    "eval.score": outcome.pre_delivery_eval.cumulative_reward,
+                    "eval.assurance_level": outcome.bundle.assurance_level,
+                    "eval.fallback_triggered": outcome.fallback_triggered,
+                    "eval.retries_used": outcome.retries_used,
+                    "gen_ai.output.preview": outcome.delivered_output[:512],
+                }
+            )
+            tel.record_turn(
+                agent_id=outcome.bundle.agent_id,
+                agent_version=outcome.bundle.agent_version,
+                assurance_level=outcome.bundle.assurance_level,
+                fallback_triggered=outcome.fallback_triggered,
+            )
+            return outcome
+
+    async def _execute_with_gates_inner(
+        self,
+        *,
+        task_input: str,
+        agent_bundle: AgentBundle,
+        run_agent: AgentTurnCallback,
+        schedule_async_grading: bool = True,
+    ) -> OnlineGateOutcome:
+        """Inner Hook 2 turn execution loop wrapped by `agent.turn` OTel span."""
         max_retries = agent_bundle.manifest.execution_profile.max_revision_retries
         feedback: str | None = None
         retries_used = 0
         bundle: ExecutionBundle | None = None
         pre_eval: EvaluationRecord | None = None
+        tel = get_telemetry()
 
         for attempt in range(max_retries + 1):
             bundle = await run_agent(task_input, feedback, attempt)
             bundle.retry_count = attempt
 
-            pre_eval = await self.verifier_engine.evaluate_stage(
-                bundle,
-                agent_bundle,
-                modes=("pre_delivery",),
-                stage="pre_delivery",
-                enforce_blocking_timeout=True,
-            )
+            with tel.start_span(
+                "eval.gate.pre_delivery",
+                {
+                    "eval.trace_id": bundle.trace_id,
+                    "eval.agent_id": bundle.agent_id,
+                    "eval.agent_version": bundle.agent_version,
+                    "eval.attempt": attempt,
+                },
+            ) as gate_span:
+                pre_eval = await self.verifier_engine.evaluate_stage(
+                    bundle,
+                    agent_bundle,
+                    modes=("pre_delivery",),
+                    stage="pre_delivery",
+                    enforce_blocking_timeout=True,
+                )
+                gate_span.set_attributes(
+                    {
+                        "eval.score": pre_eval.cumulative_reward,
+                        "eval.assurance_level": pre_eval.assurance_level,
+                        "eval.passed_all_blocking": pre_eval.passed_all_blocking,
+                    }
+                )
             bundle.trajectory.append(
                 TrajectoryStep(
                     step_index=len(bundle.trajectory),
@@ -653,20 +764,18 @@ class OnlineGateMiddleware:
         *,
         trigger_reason: str,
     ) -> str:
-        return await asyncio.to_thread(
-            self._capture_regression_candidate,
-            bundle,
-            eval_record,
-            trigger_reason=trigger_reason,
+        candidate = self._build_regression_candidate(
+            bundle, eval_record, trigger_reason=trigger_reason
         )
+        return await self.trace_store.aenqueue_regression_candidate(candidate)
 
-    def _capture_regression_candidate(
+    def _build_regression_candidate(
         self,
         bundle: ExecutionBundle,
         eval_record: EvaluationRecord,
         *,
         trigger_reason: str,
-    ) -> str:
+    ) -> RegressionCandidate:
         failure_tags = [
             f"failed:{r.verifier_id}"
             for r in eval_record.results
@@ -677,7 +786,7 @@ class OnlineGateMiddleware:
         if bundle.hitl_escalated:
             failure_tags.append("hitl_escalated")
 
-        candidate = RegressionCandidate(
+        return RegressionCandidate(
             trace_id=bundle.trace_id,
             agent_id=bundle.agent_id,
             agent_version=bundle.agent_version,
@@ -690,5 +799,16 @@ class OnlineGateMiddleware:
             cumulative_reward=eval_record.cumulative_reward,
             failure_tags=failure_tags,
             trigger_reason=trigger_reason,
+        )
+
+    def _capture_regression_candidate(
+        self,
+        bundle: ExecutionBundle,
+        eval_record: EvaluationRecord,
+        *,
+        trigger_reason: str,
+    ) -> str:
+        candidate = self._build_regression_candidate(
+            bundle, eval_record, trigger_reason=trigger_reason
         )
         return self.trace_store.enqueue_regression_candidate(candidate)

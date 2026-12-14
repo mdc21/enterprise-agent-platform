@@ -283,8 +283,59 @@ class LLMGateway:
         json_mode: bool = False,
         timeout_seconds: float | None = None,
     ) -> LLMCallResponse:
+        from eval_framework.telemetry import get_telemetry
+
         provider, model_name = parse_model_spec(model_spec)
         family = extract_model_family(model_spec)
+        with get_telemetry().start_span(
+            "gen_ai.chat",
+            {
+                "gen_ai.operation.name": "chat",
+                "gen_ai.system": provider,
+                "gen_ai.request.model": model_name,
+                "gen_ai.request.temperature": temperature,
+                "gen_ai.request.max_tokens": max_output_tokens,
+                "gen_ai.prompt.preview": user_prompt[:512],
+                "eval.model_family": family,
+            },
+        ) as llm_span:
+            result = await self._acomplete_inner(
+                model_spec=model_spec,
+                provider=provider,
+                model_name=model_name,
+                family=family,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                json_mode=json_mode,
+                timeout_seconds=timeout_seconds,
+            )
+            llm_span.set_attributes(
+                {
+                    "gen_ai.usage.input_tokens": result.prompt_tokens,
+                    "gen_ai.usage.output_tokens": result.completion_tokens,
+                    "eval.cost_usd": result.cost_usd,
+                    "eval.latency_ms": result.latency_ms,
+                    "gen_ai.completion.preview": result.text[:512],
+                }
+            )
+            return result
+
+    async def _acomplete_inner(
+        self,
+        *,
+        model_spec: str,
+        provider: str,
+        model_name: str,
+        family: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.0,
+        max_output_tokens: int = 1024,
+        json_mode: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> LLMCallResponse:
         timeout = timeout_seconds or self.timeout_seconds
         last_retry_delays: list[float] = []
 

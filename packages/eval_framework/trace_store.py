@@ -19,6 +19,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import random
 import sqlite3
 import threading
@@ -33,15 +34,37 @@ from eval_framework.schemas import (
     AuditChainVerification,
     CalibrationAuditItem,
     CalibrationReviewEntry,
+    ErasureReport,
     EvaluationRecord,
     ExecutionBundle,
     HITLApprovalRecord,
     RegressionCandidate,
+    RetentionPolicy,
+    RetentionReport,
     utc_now_iso,
 )
 
 GENESIS_HASH = "0" * 64
 ALLOWED_TERNARY_SCORES: frozenset[float] = frozenset({0.0, 0.5, 1.0})
+AUDIT_FORBIDDEN_CONTENT_KEYS: frozenset[str] = frozenset(
+    {"task_input", "output", "query", "prompt", "answer", "raw_text"}
+)
+
+
+def compute_payload_digest(canonical_payload_json: str) -> str:
+    """SHA-256 digest of a canonical JSON audit payload (enables GDPR erasure without breaking chain)."""
+    return hashlib.sha256(canonical_payload_json.encode()).hexdigest()
+
+
+def sanitize_audit_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip raw user content keys from audit metadata; callers rely on payload_digest."""
+    sanitized: dict[str, Any] = {}
+    for k, v in payload.items():
+        if k in AUDIT_FORBIDDEN_CONTENT_KEYS:
+            sanitized[f"{k}_digest"] = hashlib.sha256(str(v).encode()).hexdigest()
+        else:
+            sanitized[k] = v
+    return sanitized
 
 
 def compute_audit_hash(
@@ -51,9 +74,13 @@ def compute_audit_hash(
     event_type: str,
     canonical_payload_json: str,
     prev_hash: str,
+    payload_digest: str | None = None,
 ) -> str:
-    """Deterministic SHA-256 chain link over an audit event."""
-    material = f"{seq}|{timestamp}|{event_type}|{canonical_payload_json}|{prev_hash}"
+    """Deterministic SHA-256 chain link over an audit event (digest-based in Wave B+)."""
+    if payload_digest:
+        material = f"{seq}|{timestamp}|{event_type}|{payload_digest}|{prev_hash}"
+    else:
+        material = f"{seq}|{timestamp}|{event_type}|{canonical_payload_json}|{prev_hash}"
     return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -181,7 +208,39 @@ class TraceStore(ABC):
 
     @abstractmethod
     def verify_audit_chain(self) -> AuditChainVerification:
-        """Cryptographically verify both SQLite audit_events and audit_trail.jsonl."""
+        """Cryptographically verify both DB audit_events and audit_trail.jsonl."""
+
+    def apply_retention_policy(
+        self, policy: RetentionPolicy, *, now: datetime | None = None
+    ) -> RetentionReport:
+        """Purge expired operational records per environment without touching audit_events."""
+        raise NotImplementedError
+
+    def erase_user_data(
+        self,
+        user_id: str,
+        *,
+        actor_id: str,
+        reason: str = "GDPR erasure request",
+    ) -> ErasureReport:
+        """Erase all operational data for `user_id` while keeping hash-chained audit_events intact."""
+        raise NotImplementedError
+
+    async def aapply_retention_policy(
+        self, policy: RetentionPolicy, *, now: datetime | None = None
+    ) -> RetentionReport:
+        return await asyncio.to_thread(self.apply_retention_policy, policy, now=now)
+
+    async def aerase_user_data(
+        self,
+        user_id: str,
+        *,
+        actor_id: str,
+        reason: str = "GDPR erasure request",
+    ) -> ErasureReport:
+        return await asyncio.to_thread(
+            self.erase_user_data, user_id, actor_id=actor_id, reason=reason
+        )
 
     # Full Async TraceStore Interface (Phase 4 Wave A — Item A2)
     async def asave_trace(
@@ -515,6 +574,7 @@ class SQLiteTraceStore(TraceStore):
                     timestamp TEXT NOT NULL,
                     event_type TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
+                    payload_digest TEXT,
                     prev_hash TEXT NOT NULL,
                     hash TEXT NOT NULL
                 );
@@ -532,6 +592,14 @@ class SQLiteTraceStore(TraceStore):
                 END;
                 """
             )
+
+            # 1b. Add `payload_digest` column if upgrading from Wave 3 audit_events table
+            post_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+            if "payload_digest" not in post_cols:
+                conn.execute("ALTER TABLE audit_events ADD COLUMN payload_digest TEXT")
 
             # 2. Migrate legacy `audit_events_legacy_v0` forward into hash-chained `audit_events` + JSONL
             if legacy_audit_renamed:
@@ -612,7 +680,11 @@ class SQLiteTraceStore(TraceStore):
 
     def log_audit_event(self, event_type: str, payload: dict[str, Any]) -> None:
         ts = utc_now_iso()
-        canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        clean_payload = sanitize_audit_payload(payload)
+        canonical_payload = json.dumps(
+            clean_payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        p_digest = compute_payload_digest(canonical_payload)
 
         with self._audit_lock:
             conn = self._connect()
@@ -629,13 +701,15 @@ class SQLiteTraceStore(TraceStore):
                     event_type=event_type,
                     canonical_payload_json=canonical_payload,
                     prev_hash=prev_hash,
+                    payload_digest=p_digest,
                 )
                 conn.execute(
                     """
-                    INSERT INTO audit_events (seq, timestamp, event_type, payload_json, prev_hash, hash)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO audit_events (
+                        seq, timestamp, event_type, payload_json, payload_digest, prev_hash, hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (next_seq, ts, event_type, canonical_payload, prev_hash, event_hash),
+                    (next_seq, ts, event_type, canonical_payload, p_digest, prev_hash, event_hash),
                 )
                 conn.commit()
             except Exception:
@@ -649,6 +723,7 @@ class SQLiteTraceStore(TraceStore):
                 "timestamp": ts,
                 "event_type": event_type,
                 "payload": json.loads(canonical_payload),
+                "payload_digest": p_digest,
                 "prev_hash": prev_hash,
                 "hash": event_hash,
             }
@@ -665,7 +740,7 @@ class SQLiteTraceStore(TraceStore):
 
         with self._connect() as conn:
             db_rows = conn.execute(
-                "SELECT seq, timestamp, event_type, payload_json, prev_hash, hash "
+                "SELECT seq, timestamp, event_type, payload_json, payload_digest, prev_hash, hash "
                 "FROM audit_events ORDER BY seq ASC"
             ).fetchall()
 
@@ -678,6 +753,7 @@ class SQLiteTraceStore(TraceStore):
             ts = str(row["timestamp"])
             ev_type = str(row["event_type"])
             payload_json = str(row["payload_json"])
+            p_digest = row["payload_digest"]
             prev_hash = str(row["prev_hash"])
             stored_hash = str(row["hash"])
             db_by_seq[seq] = (ts, ev_type, payload_json, prev_hash, stored_hash)
@@ -692,12 +768,17 @@ class SQLiteTraceStore(TraceStore):
                 )
                 if first_invalid is None:
                     first_invalid = seq
+            if p_digest and compute_payload_digest(payload_json) != str(p_digest):
+                errors.append(f"SQLite seq={seq} payload_digest mismatch.")
+                if first_invalid is None:
+                    first_invalid = seq
             recomputed = compute_audit_hash(
                 seq=seq,
                 timestamp=ts,
                 event_type=ev_type,
                 canonical_payload_json=payload_json,
                 prev_hash=prev_hash,
+                payload_digest=str(p_digest) if p_digest else None,
             )
             if stored_hash != recomputed:
                 errors.append(
@@ -735,6 +816,7 @@ class SQLiteTraceStore(TraceStore):
                 canonical_payload = json.dumps(
                     payload_obj, sort_keys=True, separators=(",", ":"), default=str
                 )
+                p_digest = entry.get("payload_digest")
                 prev_hash = str(entry.get("prev_hash", ""))
                 stored_hash = str(entry.get("hash", ""))
 
@@ -748,12 +830,17 @@ class SQLiteTraceStore(TraceStore):
                     )
                     if first_invalid is None:
                         first_invalid = seq
+                if p_digest and compute_payload_digest(canonical_payload) != str(p_digest):
+                    errors.append(f"JSONL seq={seq} payload_digest tampered.")
+                    if first_invalid is None:
+                        first_invalid = seq
                 recomputed = compute_audit_hash(
                     seq=seq,
                     timestamp=ts,
                     event_type=ev_type,
                     canonical_payload_json=canonical_payload,
                     prev_hash=prev_hash,
+                    payload_digest=str(p_digest) if p_digest else None,
                 )
                 if stored_hash != recomputed:
                     errors.append(
@@ -788,6 +875,122 @@ class SQLiteTraceStore(TraceStore):
             jsonl_events=jsonl_count,
             first_invalid_seq=first_invalid,
             errors=errors,
+        )
+
+    def _delete_trace_ids_controlled(self, conn: sqlite3.Connection, trace_ids: list[str]) -> tuple[int, int, int, int]:
+        """Controlled purge for retention & GDPR erasure (never touches audit_events)."""
+        if not trace_ids:
+            return 0, 0, 0, 0
+        placeholders = ",".join("?" for _ in trace_ids)
+        conn.execute("DROP TRIGGER IF EXISTS trg_trace_revisions_no_delete")
+        try:
+            t_cur = conn.execute(
+                f"DELETE FROM trace_revisions WHERE trace_id IN ({placeholders})", trace_ids
+            )
+            e_cur = conn.execute(
+                f"DELETE FROM evaluations WHERE trace_id IN ({placeholders})", trace_ids
+            )
+            r_cur = conn.execute(
+                f"DELETE FROM regression_queue WHERE trace_id IN ({placeholders})", trace_ids
+            )
+            c_cur = conn.execute(
+                f"DELETE FROM calibration_queue WHERE trace_id IN ({placeholders})", trace_ids
+            )
+            return t_cur.rowcount, e_cur.rowcount, r_cur.rowcount, c_cur.rowcount
+        finally:
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_trace_revisions_no_delete
+                BEFORE DELETE ON trace_revisions
+                BEGIN
+                    SELECT RAISE(ABORT, 'trace_revisions is append-only; DELETE forbidden');
+                END;
+                """
+            )
+
+    def apply_retention_policy(
+        self, policy: RetentionPolicy, *, now: datetime | None = None
+    ) -> RetentionReport:
+        from datetime import timedelta
+
+        ref = now or datetime.now(timezone.utc)
+        cutoffs = {
+            "production": (ref - timedelta(days=policy.production_days)).isoformat(),
+            "offline_eval": (ref - timedelta(days=policy.offline_eval_days)).isoformat(),
+            "staging": (ref - timedelta(days=policy.staging_days)).isoformat(),
+        }
+        with self._connect() as conn:
+            expired_ids: list[str] = []
+            for env_name, cutoff_iso in cutoffs.items():
+                rows = conn.execute(
+                    "SELECT DISTINCT trace_id FROM trace_revisions "
+                    "WHERE environment = ? AND timestamp < ?",
+                    (env_name, cutoff_iso),
+                ).fetchall()
+                expired_ids.extend(str(r["trace_id"]) for r in rows)
+            t_n, e_n, r_n, c_n = self._delete_trace_ids_controlled(conn, sorted(set(expired_ids)))
+
+        report = RetentionReport(
+            traces_purged=t_n,
+            evaluations_purged=e_n,
+            regressions_purged=r_n,
+            calibrations_purged=c_n,
+        )
+        self.log_audit_event(
+            "retention_applied",
+            {
+                "traces_purged": t_n,
+                "evaluations_purged": e_n,
+                "regressions_purged": r_n,
+                "calibrations_purged": c_n,
+                "policy": policy.model_dump(mode="json"),
+            },
+        )
+        return report
+
+    def erase_user_data(
+        self,
+        user_id: str,
+        *,
+        actor_id: str,
+        reason: str = "GDPR erasure request",
+    ) -> ErasureReport:
+        uid_norm = user_id.strip()
+        uid_hash = hashlib.sha256(uid_norm.encode()).hexdigest()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT trace_id, payload_json FROM trace_revisions"
+            ).fetchall()
+            matching_ids: set[str] = set()
+            for r in rows:
+                try:
+                    data = json.loads(str(r["payload_json"]))
+                    if str(data.get("user_context", {}).get("user_id", "")).strip() == uid_norm:
+                        matching_ids.add(str(r["trace_id"]))
+                except json.JSONDecodeError:
+                    continue
+            t_n, e_n, r_n, c_n = self._delete_trace_ids_controlled(conn, sorted(matching_ids))
+
+        self.log_audit_event(
+            "user_erasure_completed",
+            {
+                "user_id_hash": uid_hash,
+                "actor_id": actor_id,
+                "reason": reason,
+                "traces_erased": t_n,
+                "evaluations_erased": e_n,
+                "regressions_erased": r_n,
+                "calibrations_erased": c_n,
+            },
+        )
+        chain = self.verify_audit_chain()
+        return ErasureReport(
+            user_id_hash=uid_hash,
+            traces_erased=t_n,
+            evaluations_erased=e_n,
+            regressions_erased=r_n,
+            calibrations_erased=c_n,
+            audit_chain_intact=chain.valid,
         )
 
     def save_trace(self, bundle: ExecutionBundle, *, redact_pii: bool | None = None) -> str:
@@ -1264,6 +1467,20 @@ class SQLiteTraceStore(TraceStore):
                 "total_reviews": len(all_reviews),
             },
         )
+        try:
+            from eval_framework.telemetry import get_telemetry
+
+            tel = get_telemetry()
+            ai_by_vid = {r.verifier_id: float(r.score) for r in item.verifier_results}
+            for vid, h_val in validated_scores.items():
+                if vid in ai_by_vid:
+                    tel.record_calibration_drift(
+                        agent_version=item.agent_version,
+                        verifier_id=vid,
+                        abs_diff=abs(float(h_val) - ai_by_vid[vid]),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug("Calibration drift telemetry skipped: %s", exc)
         return updated
 
     def create_approval(self, record: HITLApprovalRecord) -> str:
