@@ -31,8 +31,10 @@ from pydantic import BaseModel
 from eval_framework.pii_redactor import PIIRedactor
 from eval_framework.schemas import (
     AACalibrationRecord,
+    ApprovalMetrics,
     AuditChainVerification,
     CalibrationAuditItem,
+    DashboardCounts,
     ErasureReport,
     EvaluationRecord,
     ExecutionBundle,
@@ -40,6 +42,7 @@ from eval_framework.schemas import (
     RegressionCandidate,
     RetentionPolicy,
     RetentionReport,
+    TracePageResponse,
     utc_now_iso,
 )
 from eval_framework.trace_store import TraceStore, sanitize_audit_payload
@@ -724,3 +727,57 @@ class OutboxTraceStore(TraceStore):
             evaluator_digest=evaluator_digest,
             judge_model=judge_model,
         )
+
+    def list_traces_page(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 25,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        degraded_only: bool = False,
+        verifier_errors_only: bool = False,
+        has_approval_only: bool = False,
+    ) -> TracePageResponse:
+        return self.downstream.list_traces_page(
+            cursor=cursor,
+            limit=limit,
+            agent_id=agent_id,
+            agent_version=agent_version,
+            degraded_only=degraded_only,
+            verifier_errors_only=verifier_errors_only,
+            has_approval_only=has_approval_only,
+        )
+
+    async def alist_traces_page(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 25,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        degraded_only: bool = False,
+        verifier_errors_only: bool = False,
+        has_approval_only: bool = False,
+    ) -> TracePageResponse:
+        return await self.downstream.alist_traces_page(
+            cursor=cursor,
+            limit=limit,
+            agent_id=agent_id,
+            agent_version=agent_version,
+            degraded_only=degraded_only,
+            verifier_errors_only=verifier_errors_only,
+            has_approval_only=has_approval_only,
+        )
+
+    def get_dashboard_counts(self) -> DashboardCounts:
+        return self.downstream.get_dashboard_counts()
+
+    async def aget_dashboard_counts(self) -> DashboardCounts:
+        return await self.downstream.aget_dashboard_counts()
+
+    def compute_approval_metrics(self) -> ApprovalMetrics:
+        return self.downstream.compute_approval_metrics()
+
+    async def acompute_approval_metrics(self) -> ApprovalMetrics:
+        return await self.downstream.acompute_approval_metrics()

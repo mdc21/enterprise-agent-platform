@@ -26,6 +26,7 @@ class ActiveAliasHistoryEntry(BaseModel):
     version: str
     action: Literal["initialize", "promote", "rollback", "human_override_promote"]
     actor_id: str
+    approved_by: str = ""
     timestamp: str = Field(default_factory=utc_now_iso)
     reason: str = ""
     source_candidate: str | None = None
@@ -146,6 +147,7 @@ class VersionRegistry:
             version=new_version,
             action=action,
             actor_id=actor_id,
+            approved_by=actor_id,
             timestamp=now_iso,
             reason=reason,
             source_candidate=str(cand_path),
@@ -179,6 +181,7 @@ class VersionRegistry:
                     "agent_id": stamped.manifest.agent_id,
                     "new_version": new_version,
                     "actor_id": actor_id,
+                    "approved_by": actor_id,
                     "action": action,
                     "reason": reason,
                     "source_candidate": str(cand_path),
@@ -212,6 +215,7 @@ class VersionRegistry:
             version=validated,
             action="rollback",
             actor_id=actor_id,
+            approved_by=actor_id,
             timestamp=now_iso,
             reason=reason,
             evaluator_digest=target_bundle.protected_digest,
@@ -234,6 +238,7 @@ class VersionRegistry:
                     "from_version": previous_version,
                     "to_version": validated,
                     "actor_id": actor_id,
+                    "approved_by": actor_id,
                     "reason": reason,
                     "evaluator_digest": target_bundle.protected_digest,
                 },

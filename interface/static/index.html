@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Enterprise Agent Platform — Control &amp; Trace Viewer</title>
+  <title>Enterprise Self-Healing Agentic Platform — Control Plane &amp; Trace Viewer</title>
   <style>
     :root {
       color-scheme: dark light;
@@ -17,6 +17,8 @@
       --ok: #34d399;
       --warn: #fbbf24;
       --err: #f87171;
+      --add-bg: rgba(52, 211, 153, 0.14);
+      --rem-bg: rgba(248, 113, 113, 0.14);
       --radius: 10px;
       --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -33,684 +35,590 @@
         --ok: #0f8a5f;
         --warn: #b4690e;
         --err: #c92a2a;
+        --add-bg: rgba(15, 138, 95, 0.12);
+        --rem-bg: rgba(201, 42, 42, 0.12);
       }
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: var(--font);
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    header {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 1rem;
-      padding: 1rem 1.5rem;
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-    }
-    header h1 {
-      margin: 0;
-      font-size: 1.15rem;
-      letter-spacing: -0.01em;
-    }
-    header .subtitle {
-      font-size: 0.85rem;
-      color: var(--muted);
-    }
-    .auth-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.5rem;
-    }
-    .auth-bar input {
-      min-width: 240px;
-      font-family: var(--mono);
-      font-size: 0.8rem;
-    }
-    main {
-      max-width: 1280px;
-      margin: 0 auto;
-      padding: 1.5rem;
-      display: grid;
-      gap: 1.25rem;
-    }
-    .status-banner {
-      padding: 0.7rem 1rem;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      font-size: 0.88rem;
-    }
-    .status-banner.err {
-      border-color: var(--err);
-      color: var(--err);
-    }
-    .status-banner.ok {
-      border-color: var(--ok);
-      color: var(--ok);
-    }
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-      gap: 0.9rem;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1rem 1.15rem;
-    }
-    .kpi-label {
-      font-size: 0.78rem;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--muted);
-    }
-    .kpi-value {
-      font-size: 1.55rem;
-      font-weight: 700;
-      margin-top: 0.2rem;
-    }
-    .section-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 1rem;
-      margin-bottom: 0.75rem;
-    }
-    .section-head h2 {
-      margin: 0;
-      font-size: 1rem;
-    }
-    button {
-      font: inherit;
-      cursor: pointer;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      padding: 0.42rem 0.8rem;
-      font-size: 0.86rem;
-    }
-    button.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #ffffff;
-      font-weight: 600;
-    }
-    button.danger {
-      border-color: var(--err);
-      color: var(--err);
-    }
-    button:disabled {
-      opacity: 0.55;
-      cursor: not-allowed;
-    }
-    button:focus-visible, input:focus-visible, select:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-    form.playground {
-      display: grid;
-      grid-template-columns: 180px 1fr auto;
-      gap: 0.65rem;
-      align-items: center;
-    }
-    @media (max-width: 780px) {
-      form.playground { grid-template-columns: 1fr; }
-    }
-    input, select {
-      font: inherit;
-      padding: 0.48rem 0.65rem;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-    }
-    .table-wrap { overflow-x: auto; }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.88rem;
-    }
-    th, td {
-      text-align: left;
-      padding: 0.55rem 0.65rem;
-      border-bottom: 1px solid var(--border);
-      vertical-align: top;
-    }
-    th {
-      color: var(--muted);
-      font-weight: 600;
-      font-size: 0.78rem;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-    }
-    tr:hover td { background: var(--surface-alt); }
-    .badge {
-      display: inline-block;
-      padding: 0.12rem 0.45rem;
-      border-radius: 999px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      font-family: var(--mono);
-    }
-    .badge.ok { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
-    .badge.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
-    .badge.err { background: color-mix(in srgb, var(--err) 18%, transparent); color: var(--err); }
-    .mono { font-family: var(--mono); font-size: 0.82rem; }
-    .muted { color: var(--muted); }
-    .btn-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
-    pre {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 0.75rem;
-      overflow-x: auto;
-      font-family: var(--mono);
-      font-size: 0.8rem;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    dialog {
-      width: min(920px, 94vw);
-      max-height: 88vh;
-      background: var(--surface);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1.25rem;
-    }
-    dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
-    .live-output { margin-top: 0.85rem; }
+    body { margin: 0; font-family: var(--font); background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.9rem 1.5rem; background: var(--surface); border-bottom: 1px solid var(--border); }
+    header h1 { margin: 0; font-size: 1.15rem; }
+    .subtitle { font-size: 0.82rem; color: var(--muted); }
+    .auth-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+    input, select, textarea { background: var(--surface-alt); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 0.42rem 0.65rem; font-family: inherit; font-size: 0.86rem; }
+    button { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 0.45rem 0.85rem; cursor: pointer; font-weight: 600; font-size: 0.84rem; }
+    button.secondary { background: var(--surface-alt); color: var(--text); border: 1px solid var(--border); }
+    button.ok { background: var(--ok); color: #0b1410; }
+    button.warn { background: var(--warn); color: #1f1404; }
+    button.err { background: var(--err); color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    main { max-width: 1360px; margin: 0 auto; padding: 1.25rem; display: grid; gap: 1rem; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.15rem; }
+    .kpi-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .kpi-value { font-size: 1.45rem; font-weight: 700; margin-top: 0.15rem; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 0.5rem; border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; }
+    .tab-btn { background: var(--surface-alt); color: var(--text); border: 1px solid var(--border); }
+    .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: grid; gap: 1rem; }
+    .status-banner { padding: 0.65rem 1rem; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface-alt); font-size: 0.86rem; }
+    .status-banner.ok { border-color: var(--ok); color: var(--ok); }
+    .status-banner.err { border-color: var(--err); color: var(--err); }
+    .badge { display: inline-block; padding: 0.12rem 0.5rem; border-radius: 999px; font-size: 0.74rem; font-weight: 600; background: var(--surface-alt); border: 1px solid var(--border); }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+    .row-flex { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; }
+    .mono { font-family: var(--mono); font-size: 0.8rem; }
+    .muted { color: var(--muted); font-size: 0.84rem; }
+    .sbs-diff-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+    .sbs-diff { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 0.78rem; }
+    .sbs-diff td.ln { width: 38px; color: var(--muted); text-align: right; user-select: none; border-right: 1px solid var(--border); }
+    .sbs-diff td.code { width: 47%; padding: 0.15rem 0.45rem; }
+    .sbs-diff pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
+    .sbs-diff .cell-add { background: var(--add-bg); }
+    .sbs-diff .cell-rem { background: var(--rem-bg); }
+    .ternary-group { display: inline-flex; gap: 0.3rem; }
+    .ternary-btn.selected { background: var(--ok); color: #0b1410; }
+    pre.block { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; overflow-x: auto; font-family: var(--mono); font-size: 0.8rem; white-space: pre-wrap; }
+    details summary { cursor: pointer; font-weight: 600; color: var(--accent); }
   </style>
+  <script src="/static/vendor/diff_viewer.js"></script>
 </head>
 <body>
-  <header>
-    <div>
-      <h1>Enterprise Self-Healing Agentic Platform</h1>
-      <div class="subtitle">Verified JWT Auth • Online Quality Gates • HITL Approvals • Reviewed Regressions &amp; Trace Explorer</div>
+<header>
+  <div>
+    <h1>Enterprise Self-Healing Agentic Platform — Control Plane</h1>
+    <div class="subtitle">Zero-Build Governance UI · Blind Calibration · Gate-Enforced Promotion · HITL Inbox · Cursor Traces</div>
+  </div>
+  <div class="auth-bar">
+    <input id="jwtToken" type="password" placeholder="Paste Verified Bearer JWT..." style="min-width:260px" />
+    <button onclick="saveTokenAndReload()">Connect</button>
+    <button class="secondary" onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <div id="statusBanner" class="status-banner">Enter a verified Bearer JWT (roles come strictly from signed token claims) to load governance data.</div>
+
+  <section class="kpi-grid">
+    <div class="card"><div class="kpi-label">Total Traces (SQL)</div><div class="kpi-value" id="kpiTraces">-</div></div>
+    <div class="card"><div class="kpi-label">Degraded Assurance</div><div class="kpi-value" id="kpiDegraded">-</div></div>
+    <div class="card"><div class="kpi-label">Verifier Errors</div><div class="kpi-value" id="kpiVErr">-</div></div>
+    <div class="card"><div class="kpi-label">Pending HITL</div><div class="kpi-value" id="kpiApprovals">-</div></div>
+    <div class="card"><div class="kpi-label">Pending Calibration</div><div class="kpi-value" id="kpiCalibrations">-</div></div>
+    <div class="card"><div class="kpi-label">Pending Regressions</div><div class="kpi-value" id="kpiRegressions">-</div></div>
+  </section>
+
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="traces" onclick="switchTab('traces')">1. Trace Viewer</button>
+    <button class="tab-btn" data-tab="hitl" onclick="switchTab('hitl')">2. HITL Inbox</button>
+    <button class="tab-btn" data-tab="calibration" onclick="switchTab('calibration')">3. Calibration Workbench</button>
+    <button class="tab-btn" data-tab="diff" onclick="switchTab('diff')">4. Version Diff &amp; Promotion</button>
+    <button class="tab-btn" data-tab="ops" onclick="switchTab('ops')">5. Regressions &amp; Jobs</button>
+  </nav>
+
+  <!-- TAB 1: TRACE VIEWER (D5) -->
+  <section id="tab-traces" class="tab-panel active">
+    <div class="card">
+      <div class="row-flex" style="justify-content:space-between; margin-bottom:0.75rem;">
+        <strong>Cursor-Paginated Trace Viewer (Zero N+1)</strong>
+        <div class="row-flex">
+          <input id="filterAgent" placeholder="Agent ID" style="width:140px" />
+          <input id="filterVersion" placeholder="Version (v1)" style="width:110px" />
+          <label><input type="checkbox" id="filterDegraded" /> Degraded only</label>
+          <label><input type="checkbox" id="filterVErr" /> Verifier errors</label>
+          <label><input type="checkbox" id="filterApproval" /> Has approvals</label>
+          <button onclick="loadTraces(null)">Apply Filters</button>
+          <button class="secondary" id="btnNextTraces" disabled onclick="loadTraces(state.nextCursor)">Next Page &rarr;</button>
+        </div>
+      </div>
+      <div class="muted" id="tracePageMeta"></div>
+      <table>
+        <thead>
+          <tr><th>Timestamp</th><th>Agent / Ver</th><th>Assurance</th><th>Reward</th><th>HITL</th><th>Query Preview</th><th>Inspect</th></tr>
+        </thead>
+        <tbody id="tracesBody"></tbody>
+      </table>
     </div>
-    <div class="auth-bar">
-      <input id="tokenInput" type="password" autocomplete="off" aria-label="Bearer JWT Token" placeholder="Paste verified Bearer JWT token..." />
-      <button type="button" id="saveTokenBtn">Set Token</button>
-      <span id="principalBadge" class="badge warn">unauthenticated</span>
-      <button type="button" id="refreshBtn">Refresh All</button>
+    <div class="card" id="traceDetailCard" style="display:none;">
+      <div class="row-flex" style="justify-content:space-between;">
+        <strong>Trace Detail</strong>
+        <button class="secondary" onclick="document.getElementById('traceDetailCard').style.display='none'">Close</button>
+      </div>
+      <pre id="traceDetailPre" class="block"></pre>
     </div>
-  </header>
+  </section>
 
-  <main>
-    <div id="statusBanner" class="status-banner" hidden role="status" aria-live="polite"></div>
-
-    <section class="kpi-grid" aria-label="Platform Health Metrics">
-      <div class="card"><div class="kpi-label">Registered Agents</div><div class="kpi-value" id="kpiAgents">-</div></div>
-      <div class="card"><div class="kpi-label">Persisted Traces</div><div class="kpi-value" id="kpiTraces">-</div></div>
-      <div class="card"><div class="kpi-label">Pending HITL Approvals</div><div class="kpi-value" id="kpiApprovals">-</div></div>
-      <div class="card"><div class="kpi-label">Pending Regressions</div><div class="kpi-value" id="kpiRegressions">-</div></div>
-      <div class="card"><div class="kpi-label">Pending Calibrations</div><div class="kpi-value" id="kpiCalibrations">-</div></div>
-    </section>
-
-    <section class="card" aria-labelledby="playgroundTitle">
-      <div class="section-head">
-        <h2 id="playgroundTitle">Online Gated Gateway Playground</h2>
-        <span class="muted mono">Identity &amp; RBAC roles come strictly from your verified JWT token</span>
+  <!-- TAB 2: HITL INBOX (D4) -->
+  <section id="tab-hitl" class="tab-panel">
+    <div class="kpi-grid" id="hitlMetricsBar"></div>
+    <div class="card">
+      <div class="row-flex" style="justify-content:space-between; margin-bottom:0.75rem;">
+        <strong>HITL Approval Inbox (Four-Eyes Enforced)</strong>
+        <div class="row-flex">
+          <select id="hitlStatusFilter" onchange="loadApprovals()">
+            <option value="">All Statuses</option>
+            <option value="pending" selected>Pending</option>
+            <option value="approved">Approved</option>
+            <option value="rejected">Rejected</option>
+            <option value="expired">Expired</option>
+          </select>
+          <button class="secondary" onclick="loadApprovals()">Reload</button>
+        </div>
       </div>
-      <form class="playground" id="queryForm">
-        <select id="agentSelect" aria-label="Target Agent">
-          <option value="rag">rag_km_agent (RAG)</option>
-          <option value="it_crm">it_crm_agent (IT/CRM)</option>
-        </select>
-        <input id="queryInput" type="text" required placeholder="Ask an enterprise policy question or request an IT/CRM action..." />
-        <button class="primary" type="submit" id="runBtn">Run Gated</button>
-      </form>
-      <div id="liveResult" class="live-output" hidden></div>
-    </section>
-
-    <section class="card" aria-labelledby="approvalsTitle">
-      <div class="section-head">
-        <h2 id="approvalsTitle">HITL Approvals Queue (Four-Eyes Control)</h2>
-        <span class="muted mono">Requires approver or admin role (requester cannot self-approve)</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Approval</th>
-              <th scope="col">Requester</th>
-              <th scope="col">Tool &amp; Args</th>
-              <th scope="col">Reason Code</th>
-              <th scope="col">Decision</th>
-            </tr>
-          </thead>
-          <tbody id="approvalsBody"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="card" aria-labelledby="tracesTitle">
-      <div class="section-head">
-        <h2 id="tracesTitle">Execution Traces &amp; Verifier Scores</h2>
-        <span class="muted mono" id="traceCountLabel"></span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Trace ID</th>
-              <th scope="col">Agent / Ver</th>
-              <th scope="col">Env</th>
-              <th scope="col">Reward</th>
-              <th scope="col">Flags</th>
-              <th scope="col">Latency</th>
-              <th scope="col">Task Input</th>
-              <th scope="col">Inspect</th>
-            </tr>
-          </thead>
-          <tbody id="tracesBody"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="card" aria-labelledby="regressionsTitle">
-      <div class="section-head">
-        <h2 id="regressionsTitle">Regression Candidate Queue (Reviewed Online-to-Offline Bridge)</h2>
-        <span class="muted mono">Requires reviewer or admin role; review before promote</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Candidate</th>
-              <th scope="col">Agent</th>
-              <th scope="col">Reward</th>
-              <th scope="col">Review Status</th>
-              <th scope="col">Query</th>
-              <th scope="col">Action</th>
-            </tr>
-          </thead>
-          <tbody id="regressionsBody"></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
-
-  <dialog id="traceDialog" aria-labelledby="dialogTitle">
-    <div class="section-head">
-      <h2 id="dialogTitle">Trace Inspection</h2>
-      <button type="button" id="closeDialogBtn">Close</button>
+      <div id="hitlList"></div>
     </div>
-    <div id="dialogBody"></div>
-  </dialog>
+  </section>
 
-  <script>
-    const $ = (id) => document.getElementById(id);
-    const TOKEN_KEY = "eval_platform_bearer_jwt";
+  <!-- TAB 3: CALIBRATION WORKBENCH (D1 & D2) -->
+  <section id="tab-calibration" class="tab-panel">
+    <div class="card">
+      <details>
+        <summary>Inline Calibration Rubric (0.0 / 0.5 / 1.0 Ternary Scale)</summary>
+        <pre id="rubricPre" class="block" style="margin-top:0.6rem;">Loading rubric...</pre>
+      </details>
+    </div>
+    <div class="card">
+      <strong>Per-Verifier Judge Calibration Analytics (Uniform vs. Stratified Streams Reported Separately)</strong>
+      <div id="calibrationAnalyticsBox" style="margin-top:0.6rem;"></div>
+    </div>
+    <div class="card">
+      <div class="row-flex" style="justify-content:space-between; margin-bottom:0.6rem;">
+        <strong>Blind Human Scoring Queue (AI Judge Score Hidden Until Submit)</strong>
+        <button class="secondary" onclick="loadCalibration()">Reload</button>
+      </div>
+      <div id="calibrationQueueBox"></div>
+    </div>
+  </section>
 
-    function el(tag, attrs = {}, text = "") {
-      const node = document.createElement(tag);
-      for (const [k, v] of Object.entries(attrs)) {
-        if (k === "class") node.className = v;
-        else node.setAttribute(k, v);
-      }
-      if (text !== undefined && text !== null && text !== "") node.textContent = String(text);
-      return node;
+  <!-- TAB 4: VERSION DIFF & PROMOTION (D3) -->
+  <section id="tab-diff" class="tab-panel">
+    <div class="card">
+      <div class="row-flex">
+        <label>Agent:
+          <select id="diffAgentSelect" onchange="loadCandidatesForAgent()"></select>
+        </label>
+        <label>Candidate Run:
+          <select id="diffCandidateSelect" onchange="loadCandidateDiff()"></select>
+        </label>
+        <button class="secondary" onclick="loadCandidateDiff()">Load Diff</button>
+      </div>
+    </div>
+    <div id="diffVerdictCard" class="card" style="display:none;"></div>
+    <div id="diffProtectedCard" class="card" style="display:none;"></div>
+    <div id="diffTunableCard" class="card" style="display:none;"></div>
+    <div id="diffProvenanceCard" class="card" style="display:none;"></div>
+    <div id="diffRollbackCard" class="card">
+      <strong>Rollback Active Version (Single Alias Change via Control Plane)</strong>
+      <div class="row-flex" style="margin-top:0.5rem;">
+        <input id="rollbackTargetVer" placeholder="Target version (e.g. v1)" />
+        <input id="rollbackReason" placeholder="Recorded rollback reason..." style="min-width:260px" />
+        <button class="warn" onclick="doRollback()">Roll Back Active Alias</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: REGRESSIONS & DURABLE JOBS -->
+  <section id="tab-ops" class="tab-panel">
+    <div class="card">
+      <strong>Regression Candidates (Explicit Review Required Before Dataset Promotion)</strong>
+      <div id="regressionsBox" style="margin-top:0.6rem;"></div>
+    </div>
+    <div class="card">
+      <strong>Durable Background Jobs &amp; Dead-Letter Queue (Wave C2)</strong>
+      <div id="jobsBox" style="margin-top:0.6rem;"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const state = {
+  token: localStorage.getItem("eval_jwt_token") || "",
+  nextCursor: null,
+  selectedScores: {},
+  currentActor: "",
+};
+document.getElementById("jwtToken").value = state.token;
+const esc = (s) => window.EvalDiffViewer.escapeHtml(s);
+
+function setBanner(msg, kind) {
+  const el = document.getElementById("statusBanner");
+  el.textContent = msg;
+  el.className = "status-banner " + (kind || "");
+}
+
+function authHeaders(jsonBody) {
+  const h = {};
+  if (state.token) h["Authorization"] = "Bearer " + state.token;
+  if (jsonBody) h["Content-Type"] = "application/json";
+  return h;
+}
+
+async function apiFetch(url, opts) {
+  const res = await fetch(url, opts || { headers: authHeaders(false) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
+  return data;
+}
+
+function saveTokenAndReload() {
+  state.token = document.getElementById("jwtToken").value.trim();
+  localStorage.setItem("eval_jwt_token", state.token);
+  refreshAll();
+}
+
+function switchTab(name) {
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
+  if (name === "hitl") loadApprovals();
+  if (name === "calibration") loadCalibration();
+  if (name === "diff") loadAgentsAndCandidates();
+  if (name === "ops") { loadRegressions(); loadJobs(); }
+}
+
+async function loadHealth() {
+  const h = await apiFetch("/api/health");
+  document.getElementById("kpiTraces").textContent = h.traces_count ?? "-";
+  document.getElementById("kpiDegraded").textContent = h.degraded_traces_count ?? "-";
+  document.getElementById("kpiVErr").textContent = h.verifier_error_traces_count ?? "-";
+  document.getElementById("kpiApprovals").textContent = h.pending_approvals ?? "-";
+  document.getElementById("kpiCalibrations").textContent = h.pending_calibrations ?? "-";
+  document.getElementById("kpiRegressions").textContent = h.pending_regressions ?? "-";
+  const sel = document.getElementById("diffAgentSelect");
+  if (!sel.options.length && Array.isArray(h.registered_agents)) {
+    sel.innerHTML = h.registered_agents.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+  }
+}
+
+async function loadTraces(cursor) {
+  const params = new URLSearchParams({ limit: "25" });
+  if (cursor) params.set("cursor", cursor);
+  const ag = document.getElementById("filterAgent").value.trim();
+  const ver = document.getElementById("filterVersion").value.trim();
+  if (ag) params.set("agent_id", ag);
+  if (ver) params.set("agent_version", ver);
+  if (document.getElementById("filterDegraded").checked) params.set("degraded_only", "true");
+  if (document.getElementById("filterVErr").checked) params.set("verifier_errors_only", "true");
+  if (document.getElementById("filterApproval").checked) params.set("has_approval_only", "true");
+
+  const data = await apiFetch("/api/traces?" + params.toString(), { headers: authHeaders(false) });
+  state.nextCursor = data.next_cursor;
+  document.getElementById("btnNextTraces").disabled = !data.has_more;
+  document.getElementById("tracePageMeta").textContent = `Showing ${data.traces.length} of ${data.total_count} matching traces.`;
+  document.getElementById("tracesBody").innerHTML = data.traces.map((t) => {
+    const aCls = t.assurance_level === "full" ? "ok" : (t.assurance_level === "degraded" ? "warn" : "err");
+    return `<tr>
+      <td class="mono">${esc(t.timestamp.slice(0, 19))}</td>
+      <td>${esc(t.agent_id)} <span class="badge">${esc(t.agent_version)}</span></td>
+      <td><span class="badge ${aCls}">${esc(t.assurance_level)}</span> ${t.has_verifier_errors ? '<span class="badge err">verr</span>' : ""}</td>
+      <td>${t.cumulative_reward != null ? t.cumulative_reward.toFixed(3) : "-"}</td>
+      <td>${t.pending_approvals > 0 ? `<span class="badge warn">${t.pending_approvals} pending</span>` : (t.total_approvals || "-")}</td>
+      <td>${esc(t.task_input.slice(0, 80))}</td>
+      <td><button class="secondary" onclick="inspectTrace('${esc(t.trace_id)}')">View</button></td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="7" class="muted">No matching traces.</td></tr>';
+}
+
+async function inspectTrace(traceId) {
+  const data = await apiFetch("/api/traces/" + encodeURIComponent(traceId), { headers: authHeaders(false) });
+  document.getElementById("traceDetailPre").textContent = JSON.stringify(data, null, 2);
+  document.getElementById("traceDetailCard").style.display = "block";
+}
+
+async function loadApprovals() {
+  const st = document.getElementById("hitlStatusFilter").value;
+  const q = st ? ("?status=" + encodeURIComponent(st)) : "";
+  const data = await apiFetch("/api/approvals" + q, { headers: authHeaders(false) });
+  state.currentActor = data.current_actor_id || "";
+  const m = data.metrics || {};
+  document.getElementById("hitlMetricsBar").innerHTML = [
+    ["Pending", m.pending], ["Approved", m.approved], ["Rejected", m.rejected],
+    ["Expired", m.expired], ["Executed", m.executed],
+    ["Mean Latency", m.mean_approval_latency_seconds != null ? m.mean_approval_latency_seconds + "s" : "-"],
+    ["P95 Latency", m.p95_approval_latency_seconds != null ? m.p95_approval_latency_seconds + "s" : "-"],
+  ].map(([k, v]) => `<div class="card"><div class="kpi-label">${esc(k)}</div><div class="kpi-value">${esc(v)}</div></div>`).join("");
+
+  document.getElementById("hitlList").innerHTML = (data.approvals || []).map((a) => {
+    const sameUser = a.requester_id === state.currentActor;
+    const isPending = a.status === "pending";
+    const fourEyesBadge = sameUser
+      ? '<span class="badge err">Four-Eyes Blocked (you requested this)</span>'
+      : '<span class="badge ok">Four-Eyes Eligible</span>';
+    return `<div class="card" style="margin-bottom:0.7rem;">
+      <div class="row-flex" style="justify-content:space-between;">
+        <div><strong>${esc(a.tool_name)}</strong> <span class="badge">${esc(a.status)}</span> <span class="badge warn">${esc(a.reason_code)}</span> ${fourEyesBadge}</div>
+        <div class="mono muted">Expires: ${esc(a.expires_at || "none")}</div>
+      </div>
+      <div class="muted" style="margin:0.35rem 0;">Requester: <code>${esc(a.requester_id)}</code> · Agent: <code>${esc(a.agent_id)}@${esc(a.agent_version)}</code> · Reason: ${esc(a.reason)}</div>
+      <pre class="block">${esc(JSON.stringify(a.arguments, null, 2))}</pre>
+      ${isPending ? `<div class="row-flex" style="margin-top:0.5rem;">
+        <input id="hitlNote-${esc(a.approval_id)}" placeholder="Approval/rejection reason..." style="min-width:260px" />
+        <button class="ok" ${sameUser ? "disabled" : ""} onclick="decideApproval('${esc(a.approval_id)}','approved')">Approve &amp; Execute</button>
+        <button class="err" ${sameUser ? "disabled" : ""} onclick="decideApproval('${esc(a.approval_id)}','rejected')">Reject</button>
+      </div>` : `<div class="muted">Decided by: ${esc(a.decided_by || "-")} · Executed: ${esc(a.executed_at || "no")}</div>`}
+    </div>`;
+  }).join("") || '<div class="muted">No approvals in this filter.</div>';
+}
+
+async function decideApproval(approvalId, decision) {
+  const notes = (document.getElementById("hitlNote-" + approvalId)?.value || "").trim() || ("UI " + decision);
+  await apiFetch("/api/approvals/" + encodeURIComponent(approvalId) + "/decide", {
+    method: "POST",
+    headers: authHeaders(true),
+    body: JSON.stringify({ decision, notes }),
+  });
+  setBanner(`Approval ${approvalId} marked ${decision}.`, "ok");
+  await loadApprovals();
+  await loadHealth();
+}
+
+function renderStreamTable(title, mapObj) {
+  const entries = Object.values(mapObj || {});
+  if (!entries.length) return `<div class="muted">${esc(title)}: no reviewed labels yet.</div>`;
+  return `<h4>${esc(title)}</h4><table>
+    <thead><tr><th>Verifier</th><th>N Labels</th><th>MAE (90% CI)</th><th>Weighted Kappa (Double-Scored)</th><th>Trend</th><th>Gate Status</th></tr></thead>
+    <tbody>${entries.map((m) => {
+      const ci = m.mae != null ? `${m.mae.toFixed(3)} [${m.mae_ci_lower.toFixed(3)}, ${m.mae_ci_upper.toFixed(3)}]` : "-";
+      const kap = m.weighted_kappa != null ? `${m.weighted_kappa.toFixed(3)} (n=${m.n_double_scored})` : "n/a";
+      const trend = (m.trend || []).map((t) => `${t.bucket}:${t.mae.toFixed(2)}`).join(" -> ") || "-";
+      const badge = m.judge_unverified
+        ? `<span class="badge err">judge_unverified (${esc(m.unverified_reason)})</span>`
+        : '<span class="badge ok">verified</span>';
+      return `<tr><td class="mono">${esc(m.verifier_id)}</td><td>${m.n_labels}</td><td class="mono">${esc(ci)}</td><td class="mono">${esc(kap)}</td><td class="mono">${esc(trend)}</td><td>${badge}</td></tr>`;
+    }).join("")}</tbody></table>`;
+}
+
+async function loadCalibration() {
+  try {
+    const rub = await apiFetch("/api/calibration/rubric", { headers: authHeaders(false) });
+    document.getElementById("rubricPre").textContent = rub.markdown || "";
+  } catch (_) {}
+  const data = await apiFetch("/api/calibration", { headers: authHeaders(false) });
+  const a = data.analytics || {};
+  document.getElementById("calibrationAnalyticsBox").innerHTML =
+    `<div class="muted" style="margin-bottom:0.5rem;">Uniform items: ${a.uniform_items || 0} · Stratified items: ${a.stratified_items || 0} · Double-scored: ${a.double_scored_items || 0}</div>` +
+    renderStreamTable("Uniform Random Stream (Unbiased MAE — Feeds Promotion Gate)", a.uniform_stream) +
+    renderStreamTable("Stratified Stream (Near-Threshold & Verifier Disagreements)", a.stratified_stream);
+
+  document.getElementById("calibrationQueueBox").innerHTML = (data.items || []).map((item) => {
+    const blindBadge = item.blind_mode ? '<span class="badge warn">BLIND: AI score hidden until submit</span>' : '<span class="badge ok">REVEALED</span>';
+    const streamBadge = `<span class="badge">${esc(item.sampling_stream)} (${esc(item.sampling_reason)})</span>`;
+    const activeV = (item.verifier_results || []).filter((v) => !v.skipped);
+    const controls = activeV.map((v) => {
+      const key = item.audit_id + "::" + v.verifier_id;
+      const cur = state.selectedScores[key];
+      return `<div class="row-flex" style="margin:0.3rem 0;">
+        <span class="mono" style="min-width:190px">${esc(v.verifier_id)}</span>
+        <div class="ternary-group">
+          ${[0.0, 0.5, 1.0].map((val) => `<button type="button" class="secondary ternary-btn ${cur === val ? "selected" : ""}" onclick="pickScore('${esc(item.audit_id)}','${esc(v.verifier_id)}',${val},this)">${val.toFixed(1)}</button>`).join("")}
+        </div>
+        ${!item.blind_mode ? `<span class="mono muted">AI=${v.score} | ${esc(v.explanation)}</span>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="card" style="margin-bottom:0.75rem;">
+      <div class="row-flex" style="justify-content:space-between;">
+        <div><strong>${esc(item.agent_id)}@${esc(item.agent_version)}</strong> ${blindBadge} ${streamBadge}</div>
+        <span class="mono muted">${esc(item.audit_id.slice(0, 12))}</span>
+      </div>
+      <div style="margin:0.4rem 0;"><strong>Query:</strong> ${esc(item.task_input)}</div>
+      <div style="margin:0.4rem 0;"><strong>Output:</strong> ${esc(item.output)}</div>
+      ${controls}
+      <div class="row-flex" style="margin-top:0.5rem;">
+        <input id="calNotes-${esc(item.audit_id)}" placeholder="Reviewer notes..." style="min-width:260px" />
+        <button class="ok" onclick="submitCalibration('${esc(item.audit_id)}')">Submit Blind Review</button>
+      </div>
+    </div>`;
+  }).join("") || '<div class="muted">No calibration items queued.</div>';
+}
+
+function pickScore(auditId, vid, val, btn) {
+  state.selectedScores[auditId + "::" + vid] = val;
+  btn.parentElement.querySelectorAll("button").forEach((b) => b.classList.remove("selected"));
+  btn.classList.add("selected");
+}
+
+async function submitCalibration(auditId) {
+  const human_scores = {};
+  Object.entries(state.selectedScores).forEach(([k, v]) => {
+    if (k.startsWith(auditId + "::")) human_scores[k.split("::")[1]] = v;
+  });
+  const reviewer_notes = (document.getElementById("calNotes-" + auditId)?.value || "").trim();
+  await apiFetch("/api/calibration/" + encodeURIComponent(auditId) + "/review", {
+    method: "POST",
+    headers: authHeaders(true),
+    body: JSON.stringify({ human_scores, reviewer_notes }),
+  });
+  setBanner("Blind calibration review submitted; AI judge scores revealed.", "ok");
+  await loadCalibration();
+}
+
+async function loadAgentsAndCandidates() {
+  await loadHealth();
+  await loadCandidatesForAgent();
+}
+
+async function loadCandidatesForAgent() {
+  const agentId = document.getElementById("diffAgentSelect").value;
+  if (!agentId) return;
+  const data = await apiFetch("/api/agents/" + encodeURIComponent(agentId) + "/candidates", { headers: authHeaders(false) });
+  const sel = document.getElementById("diffCandidateSelect");
+  sel.innerHTML = (data.candidates || []).map((c) => `<option value="${esc(c.run_id)}">${esc(c.run_id)} (${esc(c.verdict || "no-report")})</option>`).join("");
+  if (data.candidates && data.candidates.length) await loadCandidateDiff();
+}
+
+async function loadCandidateDiff() {
+  const agentId = document.getElementById("diffAgentSelect").value;
+  const runId = document.getElementById("diffCandidateSelect").value;
+  if (!agentId || !runId) return;
+  const d = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/candidates/${encodeURIComponent(runId)}/diff`, { headers: authHeaders(false) });
+  const p = d.promotion || {};
+  const vCls = p.verdict === "promote" ? "ok" : (p.verdict === "inconclusive" ? "warn" : "err");
+  const canNormalPromote = p.verdict === "promote" && d.protected_unchanged;
+  const canOverride = p.verdict === "inconclusive" && d.protected_unchanged && !p.tampering_detected;
+
+  const vCard = document.getElementById("diffVerdictCard");
+  vCard.style.display = "block";
+  vCard.innerHTML = `<div class="row-flex" style="justify-content:space-between;">
+    <div><strong>Gate Verdict:</strong> <span class="badge ${vCls}">${esc(p.verdict || "UNVERIFIED")}</span>
+      ${p.judge_unverified ? '<span class="badge err">judge_unverified</span>' : ""}
+      ${!d.protected_unchanged ? '<span class="badge err">PROTECTED FILES TAMPERED</span>' : '<span class="badge ok">Protected Policy Unchanged</span>'}
+    </div>
+    <div class="mono">Delta: ${p.reward_delta != null ? p.reward_delta.toFixed(4) : "-"} · 90% CI [${p.ci_lower_90 ?? "-"}, ${p.ci_upper_90 ?? "-"}]</div>
+  </div>
+  <ul>${(p.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+  <div class="row-flex" style="margin-top:0.6rem;">
+    <input id="promoReason" placeholder="Recorded promotion / PR reason..." style="min-width:260px" />
+    <button class="ok" ${canNormalPromote ? "" : "disabled"} onclick="promoteCandidate(false)">Approve &amp; Flip Active</button>
+    <button class="warn" ${canOverride ? "" : "disabled"} onclick="promoteCandidate(true)">Human Override Promote</button>
+    <button class="secondary" ${d.protected_unchanged && p.verdict !== "reject" ? "" : "disabled"} onclick="openCandidatePR()">Open PR</button>
+  </div>`;
+
+  const protCard = document.getElementById("diffProtectedCard");
+  protCard.style.display = "block";
+  protCard.innerHTML = `<strong>Protected Files (Read-Only · Checked Unchanged)</strong>` +
+    (d.protected_files || []).map((pf) => `<div style="margin-top:0.5rem;">
+      <span class="mono">${esc(pf.path)}</span>
+      <span class="badge ${pf.unchanged ? "ok" : "err"}">${pf.unchanged ? "UNCHANGED" : "TAMPERED"}</span>
+      <span class="mono muted">${esc(pf.baseline_digest)} vs ${esc(pf.candidate_digest)}</span>
+      <details><summary>View read-only policy</summary><pre class="block">${esc(pf.content)}</pre></details>
+    </div>`).join("");
+
+  const tunCard = document.getElementById("diffTunableCard");
+  tunCard.style.display = "block";
+  tunCard.innerHTML = `<strong>Tunable Artifacts Side-by-Side Diff</strong>` +
+    (d.tunable_files || []).map((tf) => `<div style="margin-top:0.75rem;">
+      <div class="row-flex"><span class="mono">${esc(tf.path)}</span><span class="badge ${tf.changed ? "warn" : "ok"}">${tf.changed ? "MODIFIED" : "UNCHANGED"}</span></div>
+      ${window.EvalDiffViewer.renderSideBySideDiff(tf.rows, { leftTitle: d.baseline_version, rightTitle: d.candidate_run_id })}
+    </div>`).join("");
+
+  const provCard = document.getElementById("diffProvenanceCard");
+  provCard.style.display = "block";
+  provCard.innerHTML = `<strong>Per-Task Paired Deltas &amp; Patch &rarr; Trace &rarr; Verifier Links</strong>` +
+    `<table><thead><tr><th>Task</th><th>Category</th><th>Baseline</th><th>Candidate</th><th>Delta (90% CI)</th></tr></thead><tbody>` +
+    (d.per_task_deltas || []).map((t) => `<tr><td class="mono">${esc(t.task_id)}</td><td>${esc(t.category)}</td><td>${t.baseline_mean}</td><td>${t.candidate_mean}</td><td class="mono">${t.delta >= 0 ? "+" : ""}${t.delta} [${t.ci_lower_90}, ${t.ci_upper_90}]</td></tr>`).join("") +
+    `</tbody></table>` +
+    (d.patch_links || []).map((pl) => `<div class="card" style="margin-top:0.6rem;">
+      <strong>Patch: ${esc(pl.tool_name)}</strong> — ${esc(pl.summary || pl.rationale)}
+      ${(pl.linked_traces || []).map((lt) => `<div class="mono muted">Trace ${esc(lt.trace_id)}: ${(lt.verifier_explanations || []).map((ve) => `${esc(ve.verifier_id)}=${ve.score} (${esc(ve.explanation)})`).join(" | ")}</div>`).join("")}
+    </div>`).join("");
+}
+
+async function promoteCandidate(humanOverride) {
+  const agentId = document.getElementById("diffAgentSelect").value;
+  const runId = document.getElementById("diffCandidateSelect").value;
+  const reason = (document.getElementById("promoReason").value || "").trim() || "Approved via Control Plane";
+  const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/candidates/${encodeURIComponent(runId)}/promote`, {
+    method: "POST",
+    headers: authHeaders(true),
+    body: JSON.stringify({ reason, human_override: humanOverride }),
+  });
+  setBanner(`Promoted ${runId} -> ${res.promoted_version} (approved_by=${res.approved_by}).`, "ok");
+  await loadCandidatesForAgent();
+}
+
+async function openCandidatePR() {
+  const agentId = document.getElementById("diffAgentSelect").value;
+  const runId = document.getElementById("diffCandidateSelect").value;
+  const notes = (document.getElementById("promoReason").value || "").trim();
+  const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/candidates/${encodeURIComponent(runId)}/open-pr`, {
+    method: "POST",
+    headers: authHeaders(true),
+    body: JSON.stringify({ notes }),
+  });
+  setBanner(`PR recorded for branch ${res.branch} (approved_by=${res.approved_by}).`, "ok");
+}
+
+async function doRollback() {
+  const agentId = document.getElementById("diffAgentSelect").value;
+  const target_version = document.getElementById("rollbackTargetVer").value.trim();
+  const reason = document.getElementById("rollbackReason").value.trim();
+  const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/rollback`, {
+    method: "POST",
+    headers: authHeaders(true),
+    body: JSON.stringify({ target_version, reason }),
+  });
+  setBanner(`Rolled back ${agentId} to ${res.active_version} (approved_by=${res.approved_by}).`, "ok");
+}
+
+async function loadRegressions() {
+  const data = await apiFetch("/api/regressions", { headers: authHeaders(false) });
+  document.getElementById("regressionsBox").innerHTML = (data.candidates || []).map((c) => `<div class="card" style="margin-bottom:0.5rem;">
+    <div><strong>${esc(c.agent_id)}</strong> <span class="badge">${esc(c.review_status)}</span> · ${esc(c.trigger_reason)}</div>
+    <div class="muted">${esc(c.task_input)}</div>
+    <div class="row-flex" style="margin-top:0.4rem;">
+      <button class="ok" onclick="reviewRegression('${esc(c.candidate_id)}','approved')">Approve</button>
+      <button class="err" onclick="reviewRegression('${esc(c.candidate_id)}','rejected')">Reject</button>
+      <button class="secondary" ${c.review_status === "approved" ? "" : "disabled"} onclick="promoteRegression('${esc(c.candidate_id)}','${esc(c.agent_id)}')">Promote to Dataset</button>
+    </div>
+  </div>`).join("") || '<div class="muted">No pending regression candidates.</div>';
+}
+
+async function reviewRegression(cid, decision) {
+  await apiFetch(`/api/regressions/${encodeURIComponent(cid)}/review`, {
+    method: "POST", headers: authHeaders(true), body: JSON.stringify({ decision, notes: "UI review" }),
+  });
+  await loadRegressions();
+}
+
+async function promoteRegression(cid, agentId) {
+  await apiFetch(`/api/regressions/${encodeURIComponent(cid)}/promote`, {
+    method: "POST", headers: authHeaders(true), body: JSON.stringify({ agent_id: agentId, split: "failures" }),
+  });
+  setBanner(`Regression ${cid} promoted to dataset.`, "ok");
+  await loadRegressions();
+}
+
+async function loadJobs() {
+  const data = await apiFetch("/api/jobs", { headers: authHeaders(false) });
+  document.getElementById("jobsBox").innerHTML = `<table><thead><tr><th>Job ID</th><th>Type</th><th>Ref</th><th>Status</th><th>Attempts</th><th>Action</th></tr></thead><tbody>` +
+    (data.jobs || []).map((j) => `<tr><td class="mono">${esc(j.job_id)}</td><td>${esc(j.job_type)}</td><td class="mono">${esc(j.ref_id)}</td><td><span class="badge">${esc(j.status)}</span></td><td>${j.attempts}/${j.max_attempts}</td><td>${j.status === "dead_letter" ? `<button class="warn" onclick="retryJob('${esc(j.job_id)}')">Retry</button>` : "-"}</td></tr>`).join("") +
+    `</tbody></table>`;
+}
+
+async function retryJob(jobId) {
+  await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST", headers: authHeaders(false) });
+  setBanner(`Job ${jobId} requeued from DLQ.`, "ok");
+  await loadJobs();
+}
+
+async function refreshAll() {
+  try {
+    await loadHealth();
+    if (state.token) {
+      await loadTraces(null);
+      setBanner("Connected with verified Bearer JWT.", "ok");
     }
+  } catch (err) {
+    setBanner("Error: " + err.message, "err");
+  }
+}
 
-    function showBanner(message, kind = "") {
-      const banner = $("statusBanner");
-      if (!message) {
-        banner.hidden = true;
-        return;
-      }
-      banner.hidden = false;
-      banner.className = kind ? `status-banner ${kind}` : "status-banner";
-      banner.textContent = message;
-    }
-
-    function getToken() {
-      return (sessionStorage.getItem(TOKEN_KEY) || "").trim();
-    }
-
-    function updatePrincipalBadge() {
-      const tok = getToken();
-      const badge = $("principalBadge");
-      if (!tok) {
-        badge.className = "badge warn";
-        badge.textContent = "unauthenticated";
-        return;
-      }
-      try {
-        const parts = tok.split(".");
-        const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-        const roles = Array.isArray(payload.roles) ? payload.roles.join(",") : "";
-        badge.className = "badge ok";
-        badge.textContent = `${payload.sub || "user"}${roles ? ` [${roles}]` : ""}`;
-      } catch {
-        badge.className = "badge err";
-        badge.textContent = "invalid jwt";
-      }
-    }
-
-    async function apiFetch(url, options = {}) {
-      const headers = new Headers(options.headers || {});
-      const tok = getToken();
-      if (tok) headers.set("Authorization", `Bearer ${tok}`);
-      const resp = await fetch(url, { ...options, headers });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        const detail = data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : resp.statusText;
-        throw new Error(`HTTP ${resp.status}: ${detail}`);
-      }
-      return data;
-    }
-
-    function rewardBadge(score) {
-      if (score === null || score === undefined) return el("span", { class: "badge" }, "n/a");
-      const cls = score >= 0.85 ? "ok" : (score >= 0.70 ? "warn" : "err");
-      return el("span", { class: `badge ${cls}` }, Number(score).toFixed(3));
-    }
-
-    async function loadDashboard() {
-      showBanner("");
-      try {
-        const healthRes = await fetch("/api/health").then((r) => r.json());
-        $("kpiTraces").textContent = String(healthRes.traces_count ?? 0);
-        $("kpiApprovals").textContent = String(healthRes.pending_approvals ?? 0);
-        $("kpiRegressions").textContent = String(healthRes.pending_regressions ?? 0);
-        $("kpiCalibrations").textContent = String(healthRes.pending_calibrations ?? 0);
-      } catch (err) {
-        showBanner(`Health check failed: ${err.message}`, "err");
-      }
-
-      if (!getToken()) {
-        $("kpiAgents").textContent = "-";
-        showBanner("Paste a verified Bearer JWT token in the top bar to view traces, approvals, and regressions.", "");
-        return;
-      }
-
-      const [agentsRes, tracesRes, regRes, appRes] = await Promise.allSettled([
-        apiFetch("/api/agents"),
-        apiFetch("/api/traces?limit=30"),
-        apiFetch("/api/regressions"),
-        apiFetch("/api/approvals?status=pending"),
-      ]);
-
-      if (agentsRes.status === "fulfilled") {
-        $("kpiAgents").textContent = String((agentsRes.value.agents || []).length);
-      } else {
-        $("kpiAgents").textContent = "!";
-        showBanner(agentsRes.reason.message, "err");
-      }
-
-      // Render HITL Approvals
-      const abody = $("approvalsBody");
-      abody.replaceChildren();
-      if (appRes.status !== "fulfilled") {
-        const tr = el("tr");
-        tr.appendChild(el("td", { colspan: "5", class: "muted" }, appRes.reason.message));
-        abody.appendChild(tr);
-      } else {
-        const items = appRes.value.approvals || [];
-        if (!items.length) {
-          const tr = el("tr");
-          tr.appendChild(el("td", { colspan: "5", class: "muted" }, "No pending HITL approvals."));
-          abody.appendChild(tr);
-        } else {
-          for (const a of items) {
-            const tr = el("tr");
-            tr.appendChild(el("td", { class: "mono" }, a.approval_id.slice(0, 8)));
-            tr.appendChild(el("td", { class: "mono" }, a.requester_id));
-            tr.appendChild(el("td", { class: "mono" }, `${a.tool_name}(${JSON.stringify(a.arguments)})`));
-            const rcTd = el("td");
-            rcTd.appendChild(el("span", { class: "badge err" }, a.reason_code));
-            tr.appendChild(rcTd);
-            const actTd = el("td");
-            const row = el("div", { class: "btn-row" });
-            const approveBtn = el("button", { type: "button", class: "primary" }, "Approve");
-            approveBtn.addEventListener("click", async () => {
-              try {
-                await apiFetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decide`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ decision: "approved", notes: "Approved via Control UI" }),
-                });
-                showBanner(`Approval ${a.approval_id.slice(0, 8)} approved and executed once.`, "ok");
-                loadDashboard();
-              } catch (err) {
-                showBanner(err.message, "err");
-              }
-            });
-            const rejectBtn = el("button", { type: "button", class: "danger" }, "Reject");
-            rejectBtn.addEventListener("click", async () => {
-              try {
-                await apiFetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decide`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ decision: "rejected", notes: "Rejected via Control UI" }),
-                });
-                showBanner(`Approval ${a.approval_id.slice(0, 8)} rejected.`, "ok");
-                loadDashboard();
-              } catch (err) {
-                showBanner(err.message, "err");
-              }
-            });
-            row.appendChild(approveBtn);
-            row.appendChild(rejectBtn);
-            actTd.appendChild(row);
-            tr.appendChild(actTd);
-            abody.appendChild(tr);
-          }
-        }
-      }
-
-      // Render Traces
-      const tbody = $("tracesBody");
-      tbody.replaceChildren();
-      if (tracesRes.status !== "fulfilled") {
-        $("traceCountLabel").textContent = "forbidden / error";
-        const tr = el("tr");
-        tr.appendChild(el("td", { colspan: "8", class: "muted" }, tracesRes.reason.message));
-        tbody.appendChild(tr);
-      } else {
-        const traces = tracesRes.value.traces || [];
-        $("traceCountLabel").textContent = `Showing ${traces.length} recent`;
-        if (!traces.length) {
-          const tr = el("tr");
-          tr.appendChild(el("td", { colspan: "8", class: "muted" }, "No traces persisted yet."));
-          tbody.appendChild(tr);
-        } else {
-          for (const t of traces) {
-            const tr = el("tr");
-            tr.appendChild(el("td", { class: "mono" }, t.trace_id.slice(0, 8)));
-            tr.appendChild(el("td", { class: "mono" }, `${t.agent_id}@${t.agent_version}`));
-            tr.appendChild(el("td", {}, t.environment));
-            const rewardTd = el("td");
-            rewardTd.appendChild(rewardBadge(t.cumulative_reward));
-            tr.appendChild(rewardTd);
-
-            const flagsTd = el("td");
-            if (t.hitl_escalated) flagsTd.appendChild(el("span", { class: "badge err" }, "HITL "));
-            if (t.fallback_triggered) flagsTd.appendChild(el("span", { class: "badge warn" }, "FALLBACK "));
-            if (t.assurance_level && t.assurance_level !== "full") {
-              flagsTd.appendChild(el("span", { class: "badge warn" }, `${t.assurance_level.toUpperCase()} `));
-            }
-            if ((t.alerts || []).length) flagsTd.appendChild(el("span", { class: "badge warn" }, `${t.alerts.length} ALERT`));
-            if (!flagsTd.childNodes.length) flagsTd.appendChild(el("span", { class: "muted" }, "clean"));
-            tr.appendChild(flagsTd);
-
-            tr.appendChild(el("td", { class: "mono" }, `${Number(t.latency_ms || 0).toFixed(0)}ms`));
-            tr.appendChild(el("td", {}, (t.task_input || "").slice(0, 72)));
-            const btnTd = el("td");
-            const btn = el("button", { type: "button" }, "Inspect");
-            btn.addEventListener("click", () => inspectTrace(t.trace_id));
-            btnTd.appendChild(btn);
-            tr.appendChild(btnTd);
-            tbody.appendChild(tr);
-          }
-        }
-      }
-
-      // Render Regressions (Review -> Promote to failures/train/val)
-      const rbody = $("regressionsBody");
-      rbody.replaceChildren();
-      if (regRes.status !== "fulfilled") {
-        const tr = el("tr");
-        tr.appendChild(el("td", { colspan: "6", class: "muted" }, regRes.reason.message));
-        rbody.appendChild(tr);
-      } else {
-        const cands = regRes.value.candidates || [];
-        if (!cands.length) {
-          const tr = el("tr");
-          tr.appendChild(el("td", { colspan: "6", class: "muted" }, "No regression candidates queued."));
-          rbody.appendChild(tr);
-        } else {
-          for (const c of cands) {
-            const tr = el("tr");
-            tr.appendChild(el("td", { class: "mono" }, c.candidate_id.slice(0, 8)));
-            tr.appendChild(el("td", { class: "mono" }, `${c.agent_id}@${c.agent_version}`));
-            const rTd = el("td");
-            rTd.appendChild(rewardBadge(c.cumulative_reward));
-            tr.appendChild(rTd);
-
-            const st = c.review_status || "pending_review";
-            const stCls = st === "approved" ? "ok" : (st === "rejected" ? "err" : "warn");
-            const stTd = el("td");
-            stTd.appendChild(el("span", { class: `badge ${stCls}` }, st));
-            tr.appendChild(stTd);
-
-            tr.appendChild(el("td", {}, (c.task_input || "").slice(0, 72)));
-            const actTd = el("td");
-            const row = el("div", { class: "btn-row" });
-
-            if (st !== "approved") {
-              const revBtn = el("button", { type: "button" }, "Approve Review");
-              revBtn.addEventListener("click", async () => {
-                try {
-                  await apiFetch(`/api/regressions/${encodeURIComponent(c.candidate_id)}/review`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ decision: "approved", notes: "Approved in Trace Viewer UI" }),
-                  });
-                  showBanner(`Reviewed & approved regression ${c.candidate_id.slice(0, 8)}.`, "ok");
-                  loadDashboard();
-                } catch (err) {
-                  showBanner(err.message, "err");
-                }
-              });
-              row.appendChild(revBtn);
-            } else {
-              const splitSel = el("select", { "aria-label": "Target split" });
-              for (const sp of ["failures", "train", "val"]) {
-                splitSel.appendChild(el("option", { value: sp }, sp));
-              }
-              const pBtn = el("button", { type: "button", class: "primary" }, "Promote");
-              pBtn.addEventListener("click", async () => {
-                try {
-                  await apiFetch(`/api/regressions/${encodeURIComponent(c.candidate_id)}/promote`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ agent_id: c.agent_id, split: splitSel.value }),
-                  });
-                  showBanner(`Promoted ${c.candidate_id.slice(0, 8)} to ${splitSel.value}.jsonl.`, "ok");
-                  loadDashboard();
-                } catch (err) {
-                  showBanner(err.message, "err");
-                }
-              });
-              row.appendChild(splitSel);
-              row.appendChild(pBtn);
-            }
-            actTd.appendChild(row);
-            tr.appendChild(actTd);
-            rbody.appendChild(tr);
-          }
-        }
-      }
-    }
-
-    async function inspectTrace(traceId) {
-      try {
-        const data = await apiFetch(`/api/traces/${encodeURIComponent(traceId)}`);
-        const body = $("dialogBody");
-        body.replaceChildren();
-        $("dialogTitle").textContent = `Trace ${traceId}`;
-
-        const t = data.trace;
-        body.appendChild(el("p", { class: "mono muted" }, `${t.agent_id}@${t.agent_version} | env=${t.environment} | assurance=${t.assurance_level || "full"} | latency=${t.latency_ms}ms | cost=$${t.cost_usd}`));
-        body.appendChild(el("h3", {}, "Task Input"));
-        body.appendChild(el("pre", {}, t.task_input));
-        body.appendChild(el("h3", {}, "Final Output"));
-        body.appendChild(el("pre", {}, t.output));
-
-        body.appendChild(el("h3", {}, "Verifier Evaluations & Provenance"));
-        for (const ev of (data.evaluations || [])) {
-          body.appendChild(el("p", { class: "mono" }, `Stage: ${ev.stage} | Reward: ${ev.cumulative_reward} | Digest: ${(ev.evaluator_digest || "").slice(0, 12)} | Alerts: ${(ev.alerts || []).join(", ") || "none"}`));
-          body.appendChild(el("pre", {}, JSON.stringify(ev.results, null, 2)));
-        }
-
-        body.appendChild(el("h3", {}, "Trajectory & Environment State"));
-        body.appendChild(el("pre", {}, JSON.stringify({ trajectory: t.trajectory, tool_calls: t.tool_calls, final_env_state: t.final_env_state }, null, 2)));
-
-        $("traceDialog").showModal();
-      } catch (err) {
-        showBanner(err.message, "err");
-      }
-    }
-
-    $("saveTokenBtn").addEventListener("click", () => {
-      const val = $("tokenInput").value.trim();
-      if (val) sessionStorage.setItem(TOKEN_KEY, val);
-      else sessionStorage.removeItem(TOKEN_KEY);
-      updatePrincipalBadge();
-      loadDashboard();
-    });
-
-    $("closeDialogBtn").addEventListener("click", () => $("traceDialog").close());
-    $("traceDialog").addEventListener("click", (e) => {
-      if (e.target === $("traceDialog")) $("traceDialog").close();
-    });
-    $("refreshBtn").addEventListener("click", loadDashboard);
-
-    $("queryForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const agent = $("agentSelect").value;
-      const query = $("queryInput").value.trim();
-      if (!query) return;
-
-      const btn = $("runBtn");
-      btn.disabled = true;
-      btn.textContent = "Running...";
-      const box = $("liveResult");
-      box.hidden = false;
-      box.replaceChildren(el("p", { class: "muted" }, "Executing through OnlineGateMiddleware..."));
-
-      try {
-        const endpoint = agent === "rag" ? "/api/chat/rag" : "/api/agents/it-crm/run";
-        const payload = await apiFetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, version: "active", await_async_grading: true }),
-        });
-        box.replaceChildren();
-        box.appendChild(el("pre", {}, JSON.stringify(payload, null, 2)));
-        await loadDashboard();
-      } catch (err) {
-        box.replaceChildren(el("pre", {}, `Request error: ${err.message}`));
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Run Gated";
-      }
-    });
-
-    $("tokenInput").value = getToken();
-    updatePrincipalBadge();
-    loadDashboard();
-  </script>
+refreshAll();
+</script>
 </body>
 </html>

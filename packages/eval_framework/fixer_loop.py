@@ -871,12 +871,25 @@ class FixerOptimizationLoop:
         )
 
         # Step 6: Statistical Gate v2 (promote | reject | inconclusive)
+        cal_items = await self.trace_store.alist_calibration_items()
+        cal_report = None
+        if cal_items:
+            from eval_framework.calibration import compute_calibration_analytics
+
+            gp = baseline_bundle.protected_policy.gate_policy
+            cal_report = compute_calibration_analytics(
+                cal_items,
+                mae_tolerance=gp.max_judge_mae_tolerance,
+                min_labels=gp.min_calibration_labels,
+            )
+
         promotion = evaluate_statistical_gate_v2(
             baseline_bundle,
             candidate_bundle,
             val_baseline,
             val_candidate,
             aa_calibration=aa_cal,
+            calibration_report=cal_report,
             bootstrap_seed=interleaving_seed,
         )
 
@@ -928,6 +941,9 @@ class FixerOptimizationLoop:
             audit_report_path=str(audit_path),
         )
         write_audit_report(report, audit_path)
+        (candidate_dir / "fixer_report.json").write_text(
+            report.model_dump_json(indent=2), encoding="utf-8"
+        )
 
         # Promote into immutable versions/vN+1 + update active.yaml ONLY when verdict == "promote"
         # AND no unapproved prompt-text patch is pending human review.
@@ -946,6 +962,9 @@ class FixerOptimizationLoop:
                 trace_store=self.trace_store,
             )
             report = report.model_copy(update={"promoted_version": promoted_version})
+            (candidate_dir / "fixer_report.json").write_text(
+                report.model_dump_json(indent=2), encoding="utf-8"
+            )
 
         await self.trace_store.alog_audit_event(
             "fixer_run_completed",

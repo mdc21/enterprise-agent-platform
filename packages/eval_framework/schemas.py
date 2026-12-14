@@ -53,7 +53,12 @@ FailMode = Literal["fail_closed", "degrade", "fail_open"]
 AssuranceLevel = Literal["full", "degraded", "failed_closed"]
 ApprovalStatus = Literal["pending", "approved", "rejected", "expired"]
 PromotionVerdict = Literal["promote", "reject", "inconclusive"]
-ValidityStatus = Literal["valid", "invalid_error_rate", "tampering_detected"]
+ValidityStatus = Literal[
+    "valid",
+    "invalid_error_rate",
+    "tampering_detected",
+    "judge_unverified",
+]
 PowerStatus = Literal["adequate", "insufficient_power"]
 
 
@@ -164,6 +169,9 @@ class GatePolicyConfig(BaseModel):
     bootstrap_confidence: float = Field(default=0.90, ge=0.50, le=0.99)
     regression_reward_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
     calibration_sample_rate: float = Field(default=0.10, ge=0.0, le=1.0)
+    # Wave D2: Calibration-gated promotion tolerances
+    max_judge_mae_tolerance: float = Field(default=0.20, ge=0.0, le=1.0)
+    min_calibration_labels: int = Field(default=10, ge=1, le=1000)
     protected_prompt_sections: list[str] = Field(
         default_factory=list,
         description="Prompt ## section headings that Fixer edit_prompt_section is forbidden to modify.",
@@ -570,6 +578,9 @@ class CalibrationAuditItem(BaseModel):
     human_scores: dict[str, float] | None = None
     reviewer_notes: str | None = None
     status: Literal["pending", "reviewed"] = "pending"
+    # Wave D1: dual sampling stream tracking (reported separately)
+    sampling_stream: Literal["uniform", "stratified"] = "uniform"
+    sampling_reason: str = "uniform_random"
 
 
 class AuditChainVerification(BaseModel):
@@ -764,6 +775,8 @@ class PromotionDecision(BaseModel):
     requires_human_override: bool = False
     requires_human_review: bool = False
     tampering_detected: bool = False
+    judge_unverified: bool = False
+    judge_unverified_verifiers: list[str] = Field(default_factory=list)
     baseline_evaluator_digest: str = ""
     candidate_evaluator_digest: str = ""
     blocking_regressions: list[str] = Field(default_factory=list)
@@ -833,3 +846,87 @@ class JobRecord(BaseModel):
     last_error: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class MAETrendPoint(BaseModel):
+    """Single chronological bucket in a verifier's calibration MAE trend."""
+
+    bucket: str
+    mae: float
+    n_labels: int
+
+
+class VerifierCalibrationMetrics(BaseModel):
+    """Per-verifier calibration health with bootstrap CI, weighted kappa & D2 gate status."""
+
+    verifier_id: str
+    stream: Literal["uniform", "stratified", "overall"] = "uniform"
+    n_labels: int = 0
+    mae: float | None = None
+    mae_ci_lower: float | None = None
+    mae_ci_upper: float | None = None
+    exact_match_rate: float | None = None
+    n_double_scored: int = 0
+    weighted_kappa: float | None = None
+    trend: list[MAETrendPoint] = Field(default_factory=list)
+    judge_unverified: bool = False
+    unverified_reason: str = ""
+
+
+class CalibrationAnalyticsReport(BaseModel):
+    """Dual-stream calibration workbench analytics report (Phase 4 Wave D — D1/D2)."""
+
+    mae_tolerance: float = 0.20
+    min_labels: int = 10
+    total_items: int = 0
+    pending_items: int = 0
+    reviewed_items: int = 0
+    uniform_items: int = 0
+    stratified_items: int = 0
+    double_scored_items: int = 0
+    uniform_stream: dict[str, VerifierCalibrationMetrics] = Field(default_factory=dict)
+    stratified_stream: dict[str, VerifierCalibrationMetrics] = Field(default_factory=dict)
+    overall: dict[str, VerifierCalibrationMetrics] = Field(default_factory=dict)
+    unverified_verifiers: list[str] = Field(default_factory=list)
+
+
+class ApprovalMetrics(BaseModel):
+    """HITL approval queue health & approval-latency metrics (Phase 4 Wave D — D4)."""
+
+    pending: int = 0
+    approved: int = 0
+    rejected: int = 0
+    expired: int = 0
+    executed: int = 0
+    mean_approval_latency_seconds: float | None = None
+    p95_approval_latency_seconds: float | None = None
+
+
+class TracePageItem(BaseModel):
+    """Single cursor-paginated trace row joined with latest eval & approval summary (no N+1)."""
+
+    bundle: ExecutionBundle
+    latest_eval: EvaluationRecord | None = None
+    has_verifier_errors: bool = False
+    pending_approvals: int = 0
+    total_approvals: int = 0
+
+
+class TracePageResponse(BaseModel):
+    """Cursor-paginated trace query result (Phase 4 Wave D — D5)."""
+
+    items: list[TracePageItem] = Field(default_factory=list)
+    next_cursor: str | None = None
+    has_more: bool = False
+    total_count: int = 0
+
+
+class DashboardCounts(BaseModel):
+    """Pure SQL COUNT(*) summary for Control Plane KPIs (zero row loading)."""
+
+    traces_count: int = 0
+    degraded_traces_count: int = 0
+    verifier_error_traces_count: int = 0
+    pending_regressions: int = 0
+    pending_calibrations: int = 0
+    pending_approvals: int = 0

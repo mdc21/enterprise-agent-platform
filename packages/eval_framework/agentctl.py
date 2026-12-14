@@ -20,11 +20,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
+from eval_framework.calibration import (
+    compute_calibration_analytics,
+    serialize_for_blind_review,
+)
 from eval_framework.cassettes import CassetteStore
 from eval_framework.fixer_loop import (
     FixerOptimizationLoop,
@@ -34,14 +37,39 @@ from eval_framework.fixer_loop import (
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.registry import AgentPlugin, AgentRegistry
-from eval_framework.schemas import AgentBundle, UserContext
+from eval_framework.schemas import AgentBundle, FixerRunReport, UserContext
 from eval_framework.statistical_gate import (
     EXIT_CODE_BY_VERDICT,
     evaluate_statistical_gate_v2,
 )
-from eval_framework.trace_store import SQLiteTraceStore
+from eval_framework.store_cli import build_trace_store_from_env
+from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
 from eval_framework.version_registry import VersionRegistry
+
+AGENT_SHORT_ALIASES: dict[str, str] = {
+    "rag-km": "rag_km_agent",
+    "it-crm": "it_crm_agent",
+}
+
+AGENT_FIRST_COMMANDS: frozenset[str] = frozenset(
+    {
+        "ingest",
+        "query",
+        "run",
+        "benchmark",
+        "fix",
+        "regressions",
+        "calibrate",
+        "promote",
+        "rollback",
+        "verify-audit",
+        "verify-audit-chain",
+        "ci-gate",
+        "aa-check",
+        "drift-check",
+    }
+)
 
 
 def _make_offline_mock_gateway() -> LLMGateway:
@@ -91,13 +119,14 @@ def _build_gateway(args: argparse.Namespace, *, force_mock: bool = False) -> LLM
     return LLMGateway(cassette_store=cassette, cost_cap_usd=cost_cap)
 
 
-def _get_store(args: argparse.Namespace) -> SQLiteTraceStore:
-    store_dir = getattr(args, "store_dir", None) or os.getenv("EVAL_STORE_DIR", ".eval_store")
-    return SQLiteTraceStore(store_dir)
+def _get_store(args: argparse.Namespace) -> TraceStore:
+    store_dir = getattr(args, "store_dir", None)
+    return build_trace_store_from_env(store_dir)
 
 
 def _resolve_plugin(registry: AgentRegistry, agent_id: str) -> AgentPlugin:
-    return registry.get(agent_id)
+    canonical = AGENT_SHORT_ALIASES.get(agent_id, agent_id)
+    return registry.get(canonical)
 
 
 def cmd_list_agents(args: argparse.Namespace, registry: AgentRegistry) -> int:
@@ -466,15 +495,238 @@ def cmd_rollback(args: argparse.Namespace, registry: AgentRegistry) -> int:
 
 def cmd_verify_audit_chain(args: argparse.Namespace, _registry: AgentRegistry) -> int:
     store = _get_store(args)
-    result = store.verify_audit_chain()
+    result = asyncio.run(store.averify_audit_chain())
     print(json.dumps(result.model_dump(mode="json"), indent=2))
-    return 0 if result.valid else 1
+    return 0 if result.valid else 2
+
+
+def cmd_ingest(args: argparse.Namespace, registry: AgentRegistry) -> int:
+    plugin = _resolve_plugin(registry, args.agent_id)
+    bundle = plugin.load_bundle(args.version, None)
+    if plugin.ingest is None:
+        print(
+            json.dumps(
+                {
+                    "agent_id": plugin.agent_id,
+                    "status": "no_op",
+                    "message": f"Agent '{plugin.agent_id}' does not require corpus ingestion.",
+                },
+                indent=2,
+            )
+        )
+        return 0
+    result = plugin.ingest(bundle, args.backend, args.persist_dir)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_regressions(args: argparse.Namespace, registry: AgentRegistry) -> int:
+    plugin = _resolve_plugin(registry, args.agent_id)
+    store = _get_store(args)
+
+    if args.review_id and args.decision:
+        reviewed = asyncio.run(
+            store.areview_regression_candidate(
+                args.review_id,
+                reviewer_id=args.actor,
+                decision=args.decision,
+                notes=args.notes,
+            )
+        )
+        print(json.dumps({"reviewed": reviewed.model_dump(mode="json")}, indent=2))
+        return 0
+
+    if args.promote_id:
+        target = plugin.datasets_dir / f"{args.split}.jsonl"
+        try:
+            promoted = asyncio.run(
+                store.apromote_regression_candidate_to_jsonl(
+                    args.promote_id, target, actor_id=args.actor
+                )
+            )
+        except PermissionError as exc:
+            print(json.dumps({"error": str(exc)}, indent=2))
+            return 2
+        print(
+            json.dumps(
+                {"promoted": promoted.model_dump(mode="json"), "target_jsonl": str(target)},
+                indent=2,
+            )
+        )
+        return 0
+
+    cands = asyncio.run(store.alist_regression_candidates(include_promoted=args.all))
+    filtered = [c for c in cands if c.agent_id == plugin.agent_id]
+    print(
+        json.dumps(
+            {
+                "agent_id": plugin.agent_id,
+                "count": len(filtered),
+                "candidates": [c.model_dump(mode="json") for c in filtered],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_calibrate(args: argparse.Namespace, registry: AgentRegistry) -> int:
+    plugin = _resolve_plugin(registry, args.agent_id)
+    store = _get_store(args)
+
+    if args.audit_id and args.scores:
+        scores_map = json.loads(args.scores)
+        updated = asyncio.run(
+            store.arecord_human_calibration(
+                args.audit_id,
+                human_scores=scores_map,
+                reviewer_notes=args.notes,
+                actor_id=args.actor,
+            )
+        )
+        all_items = [
+            it
+            for it in asyncio.run(store.alist_calibration_items(status=None))
+            if it.agent_id == plugin.agent_id
+        ]
+        analytics = compute_calibration_analytics(
+            all_items, mae_tolerance=args.mae_tolerance, min_labels=args.min_labels
+        )
+        print(
+            json.dumps(
+                {
+                    "item": serialize_for_blind_review(updated, viewer_id=args.actor),
+                    "analytics": analytics.model_dump(mode="json"),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    all_items = [
+        it
+        for it in asyncio.run(store.alist_calibration_items(status=None))
+        if it.agent_id == plugin.agent_id
+    ]
+    shown = (
+        [it for it in all_items if it.status == args.status]
+        if args.status
+        else all_items
+    )
+    analytics = compute_calibration_analytics(
+        all_items, mae_tolerance=args.mae_tolerance, min_labels=args.min_labels
+    )
+    print(
+        json.dumps(
+            {
+                "agent_id": plugin.agent_id,
+                "items": [serialize_for_blind_review(it, viewer_id=args.actor) for it in shown],
+                "analytics": analytics.model_dump(mode="json"),
+            },
+            indent=2,
+        )
+    )
+    return 3 if (args.fail_on_unverified and analytics.unverified_verifiers) else 0
+
+
+def cmd_promote(args: argparse.Namespace, registry: AgentRegistry) -> int:
+    plugin = _resolve_plugin(registry, args.agent_id)
+    store = _get_store(args)
+    agent_dir = Path(args.agent_dir) if args.agent_dir else plugin.agent_dir
+    vreg = VersionRegistry(agent_dir)
+    cand_dir = (vreg.candidates_dir / args.candidate_run_id).resolve()
+    if cand_dir.parent != vreg.candidates_dir.resolve() or not cand_dir.exists():
+        print(json.dumps({"error": f"Candidate '{args.candidate_run_id}' not found."}, indent=2))
+        return 2
+
+    baseline = vreg.load_version("active")
+    candidate = AgentBundle.from_dir(cand_dir)
+    if candidate.protected_digest != baseline.protected_digest:
+        print(
+            json.dumps(
+                {
+                    "verdict": "reject",
+                    "tampering_detected": True,
+                    "error": "Candidate protected policy/evaluator digest differs from active baseline.",
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    rep_path = cand_dir / "fixer_report.json"
+    if rep_path.exists():
+        report = FixerRunReport.model_validate_json(rep_path.read_text(encoding="utf-8"))
+        promo = report.promotion
+        if promo.tampering_detected or promo.verdict == "reject":
+            print(
+                json.dumps(
+                    {
+                        "verdict": "reject",
+                        "candidate_run_id": args.candidate_run_id,
+                        "reasons": promo.reasons,
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+        if promo.verdict == "inconclusive" and not args.human_override:
+            print(
+                json.dumps(
+                    {
+                        "verdict": "inconclusive",
+                        "candidate_run_id": args.candidate_run_id,
+                        "requires_human_override": True,
+                        "judge_unverified": promo.judge_unverified,
+                        "reasons": promo.reasons,
+                    },
+                    indent=2,
+                )
+            )
+            return 3
+    elif not args.human_override:
+        print(
+            json.dumps(
+                {
+                    "verdict": "inconclusive",
+                    "error": "Candidate lacks fixer_report.json; pass --human-override with --reason.",
+                },
+                indent=2,
+            )
+        )
+        return 3
+
+    new_ver = vreg.promote_candidate(
+        cand_dir,
+        actor_id=args.actor,
+        reason=args.reason,
+        human_override=args.human_override,
+        trace_store=store,
+    )
+    print(
+        json.dumps(
+            {
+                "verdict": "promote",
+                "agent_id": plugin.agent_id,
+                "candidate_run_id": args.candidate_run_id,
+                "promoted_version": new_ver,
+                "approved_by": args.actor,
+                "human_override": args.human_override,
+                "reason": args.reason,
+            },
+            indent=2,
+        )
+    )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentctl",
-        description="Registry-driven Enterprise Agent Evaluation & Governance CLI",
+        description=(
+            "Registry-driven Enterprise Agent Evaluation & Governance CLI. "
+            "Supports both `agentctl <agent> <cmd>` and `agentctl <cmd> <agent>`."
+        ),
     )
     parser.add_argument("--store-dir", default=None, help="Override TraceStore directory.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -482,15 +734,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list-agents", help="List all dynamically discovered AgentPlugins.")
     p_list.set_defaults(func=cmd_list_agents)
 
-    p_run = sub.add_parser("run", help="Run an online gated turn against any registered agent.")
-    p_run.add_argument("agent_id")
-    p_run.add_argument("query")
-    p_run.add_argument("--version", default="active")
-    p_run.add_argument("--user-id", default="cli_operator")
-    p_run.add_argument("--roles", default="internal")
-    p_run.add_argument("--backend", default=None)
-    p_run.add_argument("--mock", action="store_true")
-    p_run.set_defaults(func=cmd_run)
+    p_ing = sub.add_parser("ingest", help="Ingest corpus/knowledge artifacts for an agent.")
+    p_ing.add_argument("agent_id")
+    p_ing.add_argument("--version", default="active")
+    p_ing.add_argument("--backend", default="local_hash")
+    p_ing.add_argument("--persist-dir", default=None)
+    p_ing.set_defaults(func=cmd_ingest)
+
+    for run_name in ("run", "query"):
+        p_run = sub.add_parser(run_name, help="Run an online gated turn against any registered agent.")
+        p_run.add_argument("agent_id")
+        p_run.add_argument("query")
+        p_run.add_argument("--version", default="active")
+        p_run.add_argument("--user-id", default="cli_operator")
+        p_run.add_argument("--roles", default="internal")
+        p_run.add_argument("--backend", default=None)
+        p_run.add_argument("--mock", action="store_true")
+        p_run.set_defaults(func=cmd_run)
 
     p_bench = sub.add_parser("benchmark", help="Run variance-aware offline benchmark.")
     p_bench.add_argument("agent_id")
@@ -523,6 +783,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("--resume-run-id", default=None)
     p_fix.add_argument("--mock", action="store_true")
     p_fix.set_defaults(func=cmd_fix)
+
+    p_reg = sub.add_parser("regressions", help="List, review, or promote captured regression candidates.")
+    p_reg.add_argument("agent_id")
+    p_reg.add_argument("--all", action="store_true")
+    p_reg.add_argument("--review-id", default=None)
+    p_reg.add_argument("--decision", choices=["approved", "rejected"], default=None)
+    p_reg.add_argument("--promote-id", default=None)
+    p_reg.add_argument("--split", choices=["failures", "train", "val"], default="failures")
+    p_reg.add_argument("--actor", default="agentctl")
+    p_reg.add_argument("--notes", default="")
+    p_reg.set_defaults(func=cmd_regressions)
+
+    p_cal = sub.add_parser("calibrate", help="Blind calibration queue, ternary scoring & MAE/kappa analytics.")
+    p_cal.add_argument("agent_id")
+    p_cal.add_argument("--status", choices=["pending", "reviewed"], default=None)
+    p_cal.add_argument("--audit-id", default=None)
+    p_cal.add_argument("--scores", default=None, help='JSON dict of ternary scores e.g. \'{"v1": 1.0}\'')
+    p_cal.add_argument("--notes", default="")
+    p_cal.add_argument("--actor", default="agentctl")
+    p_cal.add_argument("--mae-tolerance", type=float, default=0.20)
+    p_cal.add_argument("--min-labels", type=int, default=10)
+    p_cal.add_argument("--fail-on-unverified", action="store_true")
+    p_cal.set_defaults(func=cmd_calibrate)
+
+    p_pro = sub.add_parser("promote", help="Gate-enforced candidate promotion (exit 0/2/3).")
+    p_pro.add_argument("agent_id")
+    p_pro.add_argument("candidate_run_id")
+    p_pro.add_argument("--reason", default="Promoted via agentctl")
+    p_pro.add_argument("--actor", default="agentctl")
+    p_pro.add_argument("--human-override", action="store_true")
+    p_pro.add_argument("--agent-dir", default=None)
+    p_pro.set_defaults(func=cmd_promote)
 
     p_ci = sub.add_parser("ci-gate", help="Run tiered CI gate (T1 offline / T2 live) emitting exit 0/2/3.")
     p_ci.add_argument("agent_id")
@@ -570,16 +862,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--actor", default="agentctl")
     p_rb.set_defaults(func=cmd_rollback)
 
-    p_ver = sub.add_parser("verify-audit-chain", help="Verify cryptographic hash chain of TraceStore.")
-    p_ver.set_defaults(func=cmd_verify_audit_chain)
+    for ver_name in ("verify-audit", "verify-audit-chain"):
+        p_ver = sub.add_parser(ver_name, help="Verify cryptographic hash chain of TraceStore.")
+        p_ver.set_defaults(func=cmd_verify_audit_chain)
 
     return parser
 
 
+def _normalize_argv(argv: list[str], registry: AgentRegistry) -> list[str]:
+    """Allow BOTH `agentctl <agent> <cmd> ...` (D6) and `agentctl <cmd> <agent> ...` (Wave A)."""
+    # Lift global `--store-dir` from any position so users can pass it before OR after subcommands
+    prefix: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--store-dir" and i + 1 < len(argv):
+            prefix.extend(["--store-dir", argv[i + 1]])
+            i += 2
+        elif argv[i].startswith("--store-dir="):
+            prefix.append(argv[i])
+            i += 1
+        else:
+            rest.append(argv[i])
+            i += 1
+
+    if len(rest) >= 2:
+        first_canonical = AGENT_SHORT_ALIASES.get(rest[0], rest[0])
+        second = rest[1]
+        if (registry.has(first_canonical) or rest[0] in AGENT_SHORT_ALIASES) and second in AGENT_FIRST_COMMANDS:
+            if second in {"verify-audit", "verify-audit-chain"}:
+                return [*prefix, second, *rest[2:]]
+            return [*prefix, second, first_canonical, *rest[2:]]
+    return [*prefix, *rest]
+
+
 def main(argv: list[str] | None = None, *, registry: AgentRegistry | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
     reg = registry or AgentRegistry()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    normalized = _normalize_argv(raw_argv, reg)
+    parser = build_parser()
+    args = parser.parse_args(normalized)
     return args.func(args, reg)
 
 

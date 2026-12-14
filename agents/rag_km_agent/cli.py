@@ -734,6 +734,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    # Wave D6: Delegate new unified control-plane subcommands seamlessly to agentctl
+    if raw_args and raw_args[0] in {"calibrate", "promote", "verify-audit"}:
+        from eval_framework.agentctl import main as agentctl_main
+
+        sub = raw_args[0]
+        if sub == "verify-audit":
+            return agentctl_main(["verify-audit", *raw_args[1:]])
+        return agentctl_main([sub, "rag_km_agent", *raw_args[1:]])
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

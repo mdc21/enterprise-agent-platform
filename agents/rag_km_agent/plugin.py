@@ -95,6 +95,39 @@ def _create_online_runner(
     return _run_turn
 
 
+def _ingest_rag(
+    bundle: AgentBundle,
+    backend: str | None = None,
+    persist_dir_override: str | None = None,
+) -> dict[str, Any]:
+    from agents.rag_km_agent.ingest import load_corpus_documents
+
+    domain_cfg = parse_rag_domain_config(bundle)
+    provider = build_embedding_provider(
+        backend=backend or os.getenv("RAG_EMBEDDING_BACKEND") or "local_hash",
+        model=domain_cfg.embedding.model,
+        output_dimensionality=domain_cfg.embedding.dimensions,
+    )
+    persist_dir = Path(
+        persist_dir_override or os.getenv("RAG_PERSIST_DIR") or DEFAULT_PERSIST_DIR
+    )
+    env = LocalRAGEnvironment(embedding_provider=provider, persist_dir=persist_dir)
+    docs = load_corpus_documents()
+    num_chunks = env.ingest_documents(
+        docs,
+        chunk_size_chars=domain_cfg.chunking.chunk_size_chars,
+        chunk_overlap_chars=domain_cfg.chunking.chunk_overlap_chars,
+        reset=True,
+    )
+    return {
+        "agent_id": "rag_km_agent",
+        "documents_ingested": len(docs),
+        "chunks_indexed": num_chunks,
+        "embedding_backend": provider.backend_name,
+        "persist_dir": str(persist_dir),
+    }
+
+
 def get_plugin() -> AgentPlugin:
     """Entry-point factory registered under `eval_framework.agents`."""
     return AgentPlugin(
@@ -108,4 +141,5 @@ def get_plugin() -> AgentPlugin:
         create_online_runner=_create_online_runner,
         build_verifier_registry=build_rag_verifier_registry,
         build_fixer_registry=build_rag_fixer_registry,
+        ingest=_ingest_rag,
     )

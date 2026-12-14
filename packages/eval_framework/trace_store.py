@@ -16,6 +16,7 @@ Hardening Guarantees:
 from __future__ import annotations
 
 import asyncio
+import base64
 import fcntl
 import hashlib
 import json
@@ -28,12 +29,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from eval_framework.calibration import should_sample_stratified
 from eval_framework.pii_redactor import PIIRedactor
 from eval_framework.schemas import (
     AACalibrationRecord,
+    ApprovalMetrics,
     AuditChainVerification,
     CalibrationAuditItem,
     CalibrationReviewEntry,
+    DashboardCounts,
     ErasureReport,
     EvaluationRecord,
     ExecutionBundle,
@@ -41,11 +45,29 @@ from eval_framework.schemas import (
     RegressionCandidate,
     RetentionPolicy,
     RetentionReport,
+    TracePageItem,
+    TracePageResponse,
     utc_now_iso,
 )
 
 GENESIS_HASH = "0" * 64
 ALLOWED_TERNARY_SCORES: frozenset[float] = frozenset({0.0, 0.5, 1.0})
+
+
+def encode_trace_cursor(timestamp: str, trace_id: str) -> str:
+    """Encode a keyset pagination cursor `(timestamp, trace_id)` as URL-safe base64."""
+    raw = json.dumps({"ts": timestamp, "tid": trace_id}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_trace_cursor(cursor: str) -> tuple[str, str]:
+    """Decode a keyset pagination cursor back into `(timestamp, trace_id)`."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+        return str(data["ts"]), str(data["tid"])
+    except Exception as exc:
+        raise ValueError(f"Invalid pagination cursor: {cursor!r}") from exc
 AUDIT_FORBIDDEN_CONTENT_KEYS: frozenset[str] = frozenset(
     {"task_input", "output", "query", "prompt", "answer", "raw_text"}
 )
@@ -405,6 +427,53 @@ class TraceStore(ABC):
 
     async def averify_audit_chain(self) -> AuditChainVerification:
         return await asyncio.to_thread(self.verify_audit_chain)
+
+    def list_traces_page(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 25,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        degraded_only: bool = False,
+        verifier_errors_only: bool = False,
+        has_approval_only: bool = False,
+    ) -> TracePageResponse:
+        raise NotImplementedError
+
+    async def alist_traces_page(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 25,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        degraded_only: bool = False,
+        verifier_errors_only: bool = False,
+        has_approval_only: bool = False,
+    ) -> TracePageResponse:
+        return await asyncio.to_thread(
+            self.list_traces_page,
+            cursor=cursor,
+            limit=limit,
+            agent_id=agent_id,
+            agent_version=agent_version,
+            degraded_only=degraded_only,
+            verifier_errors_only=verifier_errors_only,
+            has_approval_only=has_approval_only,
+        )
+
+    def get_dashboard_counts(self) -> DashboardCounts:
+        raise NotImplementedError
+
+    async def aget_dashboard_counts(self) -> DashboardCounts:
+        return await asyncio.to_thread(self.get_dashboard_counts)
+
+    def compute_approval_metrics(self) -> ApprovalMetrics:
+        raise NotImplementedError
+
+    async def acompute_approval_metrics(self) -> ApprovalMetrics:
+        return await asyncio.to_thread(self.compute_approval_metrics)
 
 
 class SQLiteTraceStore(TraceStore):
@@ -1190,48 +1259,69 @@ class SQLiteTraceStore(TraceStore):
             },
         )
 
-        # Governance: 5-10% production sampling for Human Calibration
-        if (
-            bundle is not None
-            and bundle.environment == "production"
-            and calibration_sample_rate > 0.0
-            and self._rng.random() < calibration_sample_rate
-        ):
-            redacted_bundle, _ = self.redactor.redact_bundle(bundle)
-            item = CalibrationAuditItem(
-                trace_id=clean_record.trace_id,
-                eval_id=clean_record.eval_id,
-                agent_id=clean_record.agent_id,
-                agent_version=clean_record.agent_version,
-                task_input=redacted_bundle.task_input,
-                output=redacted_bundle.output,
-                verifier_results=clean_record.results,
-            )
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO calibration_queue (
-                        audit_id, trace_id, eval_id, sampled_at, agent_version, status, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item.audit_id,
-                        item.trace_id,
-                        item.eval_id,
-                        item.sampled_at,
-                        item.agent_version,
-                        item.status,
-                        item.model_dump_json(),
-                    ),
+        # Governance: Dual-stream production sampling (Wave D1):
+        # 1. Capped uniform random stream (unbiased MAE estimation)
+        # 2. Stratified stream (near-threshold & verifier-disagreement cases), reported separately
+        if bundle is not None and bundle.environment == "production":
+            chosen_stream: Literal["uniform", "stratified"] | None = None
+            sampling_reason = ""
+            if calibration_sample_rate > 0.0 and self._rng.random() < calibration_sample_rate:
+                today_prefix = utc_now_iso()[:10]
+                with self._connect() as conn:
+                    cnt_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM calibration_queue WHERE sampled_at LIKE ?",
+                        (f"{today_prefix}%",),
+                    ).fetchone()
+                if int(cnt_row["cnt"]) < 100:
+                    chosen_stream = "uniform"
+                    sampling_reason = "uniform_random"
+
+            if chosen_stream is None:
+                is_strat, strat_reason = should_sample_stratified(clean_record)
+                if is_strat and calibration_sample_rate > 0.0:
+                    chosen_stream = "stratified"
+                    sampling_reason = strat_reason
+
+            if chosen_stream is not None:
+                redacted_bundle, _ = self.redactor.redact_bundle(bundle)
+                item = CalibrationAuditItem(
+                    trace_id=clean_record.trace_id,
+                    eval_id=clean_record.eval_id,
+                    agent_id=clean_record.agent_id,
+                    agent_version=clean_record.agent_version,
+                    task_input=redacted_bundle.task_input,
+                    output=redacted_bundle.output,
+                    verifier_results=clean_record.results,
+                    sampling_stream=chosen_stream,
+                    sampling_reason=sampling_reason,
                 )
-            self.log_audit_event(
-                "calibration_sampled",
-                {
-                    "audit_id": item.audit_id,
-                    "trace_id": clean_record.trace_id,
-                    "eval_id": clean_record.eval_id,
-                },
-            )
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO calibration_queue (
+                            audit_id, trace_id, eval_id, sampled_at, agent_version, status, payload_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            item.audit_id,
+                            item.trace_id,
+                            item.eval_id,
+                            item.sampled_at,
+                            item.agent_version,
+                            item.status,
+                            item.model_dump_json(),
+                        ),
+                    )
+                self.log_audit_event(
+                    "calibration_sampled",
+                    {
+                        "audit_id": item.audit_id,
+                        "trace_id": clean_record.trace_id,
+                        "eval_id": clean_record.eval_id,
+                        "sampling_stream": chosen_stream,
+                        "sampling_reason": sampling_reason,
+                    },
+                )
 
         return clean_record.eval_id
 
@@ -1512,6 +1602,31 @@ class SQLiteTraceStore(TraceStore):
                     )
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).debug("Calibration drift telemetry skipped: %s", exc)
+
+        # Wave D1: Material human-vs-judge disagreements (>= 0.5) become proposed dataset items
+        # (strictly `pending_review`, requiring human approval before dataset promotion).
+        ai_map = {r.verifier_id: float(r.score) for r in item.verifier_results if not r.skipped}
+        disagreed = [
+            f"{vid}(ai={ai_map[vid]:.2f},human={h_val:.2f})"
+            for vid, h_val in validated_scores.items()
+            if vid in ai_map and abs(float(h_val) - ai_map[vid]) >= 0.5
+        ]
+        if disagreed:
+            self.enqueue_regression_candidate(
+                RegressionCandidate(
+                    trace_id=item.trace_id,
+                    agent_id=item.agent_id,
+                    agent_version=item.agent_version,
+                    task_input=item.task_input,
+                    output=item.output,
+                    cumulative_reward=round(
+                        sum(validated_scores.values()) / max(1, len(validated_scores)), 4
+                    ),
+                    failure_tags=["calibration_disagreement", *[d.split("(")[0] for d in disagreed]],
+                    trigger_reason=f"calibration_disagreement:{';'.join(disagreed)}",
+                    review_status="pending_review",
+                )
+            )
         return updated
 
     def create_approval(self, record: HITLApprovalRecord) -> str:
@@ -1777,3 +1892,251 @@ class SQLiteTraceStore(TraceStore):
                 entry["inter_rater_exact_agreement"] = round(sum(ir) / len(ir), 4)
             summary[vid] = entry
         return summary
+
+    def get_dashboard_counts(self) -> DashboardCounts:
+        """Pure SQL COUNT(*) KPIs (zero full-row loading — Wave D5)."""
+        with self._connect() as conn:
+            traces_cnt = int(
+                conn.execute("SELECT COUNT(DISTINCT trace_id) AS c FROM trace_revisions").fetchone()["c"]
+            )
+            degraded_cnt = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS c
+                    FROM trace_revisions tr
+                    INNER JOIN (
+                        SELECT trace_id, MAX(revision) AS max_rev
+                        FROM trace_revisions GROUP BY trace_id
+                    ) latest ON tr.trace_id = latest.trace_id AND tr.revision = latest.max_rev
+                    WHERE tr.payload_json NOT LIKE '%"assurance_level":"full"%'
+                      AND tr.payload_json NOT LIKE '%"assurance_level": "full"%'
+                    """
+                ).fetchone()["c"]
+            )
+            verr_cnt = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT trace_id) AS c FROM evaluations
+                    WHERE payload_json LIKE '%"has_verifier_errors":true%'
+                       OR payload_json LIKE '%"has_verifier_errors": true%'
+                    """
+                ).fetchone()["c"]
+            )
+            pending_reg = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM regression_queue WHERE promoted_to_suite = 0"
+                ).fetchone()["c"]
+            )
+            pending_cal = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM calibration_queue WHERE status = 'pending'"
+                ).fetchone()["c"]
+            )
+            pending_app = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'"
+                ).fetchone()["c"]
+            )
+        return DashboardCounts(
+            traces_count=traces_cnt,
+            degraded_traces_count=degraded_cnt,
+            verifier_error_traces_count=verr_cnt,
+            pending_regressions=pending_reg,
+            pending_calibrations=pending_cal,
+            pending_approvals=pending_app,
+        )
+
+    def compute_approval_metrics(self) -> ApprovalMetrics:
+        """Compute HITL inbox status counts & approval-latency stats (auto-expiring stale rows)."""
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        with self._connect() as conn:
+            pending_rows = conn.execute(
+                "SELECT approval_id, payload_json FROM approvals WHERE status = 'pending'"
+            ).fetchall()
+            for prow in pending_rows:
+                rec = HITLApprovalRecord.model_validate_json(prow["payload_json"])
+                if rec.expires_at and rec.expires_at < now_iso:
+                    expired = rec.model_copy(update={"status": "expired"})
+                    conn.execute(
+                        "UPDATE approvals SET status = 'expired', payload_json = ? WHERE approval_id = ?",
+                        (expired.model_dump_json(), rec.approval_id),
+                    )
+            counts_rows = conn.execute(
+                "SELECT status, COUNT(*) AS c FROM approvals GROUP BY status"
+            ).fetchall()
+            counts = {str(r["status"]): int(r["c"]) for r in counts_rows}
+            executed = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM approvals WHERE executed_at IS NOT NULL"
+                ).fetchone()["c"]
+            )
+            decided_rows = conn.execute(
+                "SELECT created_at, decided_at FROM approvals WHERE decided_at IS NOT NULL"
+            ).fetchall()
+
+        latencies: list[float] = []
+        for drow in decided_rows:
+            try:
+                t_c = datetime.fromisoformat(str(drow["created_at"]))
+                t_d = datetime.fromisoformat(str(drow["decided_at"]))
+                latencies.append(max(0.0, (t_d - t_c).total_seconds()))
+            except ValueError:
+                continue
+
+        latencies.sort()
+        mean_lat = round(sum(latencies) / len(latencies), 2) if latencies else None
+        p95_lat = (
+            round(latencies[min(len(latencies) - 1, int(0.95 * (len(latencies) - 1)))], 2)
+            if latencies
+            else None
+        )
+        return ApprovalMetrics(
+            pending=counts.get("pending", 0),
+            approved=counts.get("approved", 0),
+            rejected=counts.get("rejected", 0),
+            expired=counts.get("expired", 0),
+            executed=executed,
+            mean_approval_latency_seconds=mean_lat,
+            p95_approval_latency_seconds=p95_lat,
+        )
+
+    def list_traces_page(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 25,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
+        degraded_only: bool = False,
+        verifier_errors_only: bool = False,
+        has_approval_only: bool = False,
+    ) -> TracePageResponse:
+        """Cursor-paginated trace query with SQL filters & batched eval/approval join (no N+1)."""
+        page_limit = max(1, min(200, int(limit)))
+        base_cte = """
+            WITH latest_traces AS (
+                SELECT tr.*
+                FROM trace_revisions tr
+                INNER JOIN (
+                    SELECT trace_id, MAX(revision) AS max_rev
+                    FROM trace_revisions
+                    GROUP BY trace_id
+                ) m ON tr.trace_id = m.trace_id AND tr.revision = m.max_rev
+            )
+        """
+        filter_clauses: list[str] = ["1=1"]
+        filter_params: list[Any] = []
+        if agent_id:
+            filter_clauses.append("lt.agent_id = ?")
+            filter_params.append(agent_id)
+        if agent_version:
+            filter_clauses.append("lt.agent_version = ?")
+            filter_params.append(agent_version)
+        if degraded_only:
+            filter_clauses.append(
+                "(lt.payload_json NOT LIKE '%\"assurance_level\":\"full\"%' "
+                "AND lt.payload_json NOT LIKE '%\"assurance_level\": \"full\"%')"
+            )
+        if verifier_errors_only:
+            filter_clauses.append(
+                "EXISTS (SELECT 1 FROM evaluations ev WHERE ev.trace_id = lt.trace_id "
+                "AND (ev.payload_json LIKE '%\"has_verifier_errors\":true%' "
+                "OR ev.payload_json LIKE '%\"has_verifier_errors\": true%'))"
+            )
+        if has_approval_only:
+            filter_clauses.append(
+                "EXISTS (SELECT 1 FROM approvals ap WHERE ap.trace_id = lt.trace_id)"
+            )
+
+        where_base = " AND ".join(filter_clauses)
+
+        cursor_clause = ""
+        page_params = list(filter_params)
+        if cursor:
+            c_ts, c_tid = decode_trace_cursor(cursor)
+            cursor_clause = " AND (lt.timestamp < ? OR (lt.timestamp = ? AND lt.trace_id < ?))"
+            page_params.extend([c_ts, c_ts, c_tid])
+        page_params.append(page_limit + 1)
+
+        with self._connect() as conn:
+            total_count = int(
+                conn.execute(
+                    f"{base_cte} SELECT COUNT(*) AS c FROM latest_traces lt WHERE {where_base}",
+                    filter_params,
+                ).fetchone()["c"]
+            )
+            rows = conn.execute(
+                f"""
+                {base_cte}
+                SELECT lt.trace_id, lt.timestamp, lt.payload_json
+                FROM latest_traces lt
+                WHERE {where_base}{cursor_clause}
+                ORDER BY lt.timestamp DESC, lt.trace_id DESC
+                LIMIT ?
+                """,
+                page_params,
+            ).fetchall()
+
+            has_more = len(rows) > page_limit
+            page_rows = rows[:page_limit]
+            trace_ids = [str(r["trace_id"]) for r in page_rows]
+
+            latest_eval_by_tid: dict[str, EvaluationRecord] = {}
+            err_tids: set[str] = set()
+            approval_counts: dict[str, tuple[int, int]] = {}
+            if trace_ids:
+                ph = ",".join("?" for _ in trace_ids)
+                ev_rows = conn.execute(
+                    f"SELECT trace_id, timestamp, payload_json FROM evaluations "
+                    f"WHERE trace_id IN ({ph}) ORDER BY timestamp ASC",
+                    trace_ids,
+                ).fetchall()
+                for er in ev_rows:
+                    ev = EvaluationRecord.model_validate_json(er["payload_json"])
+                    latest_eval_by_tid[ev.trace_id] = ev
+                    if ev.has_verifier_errors:
+                        err_tids.add(ev.trace_id)
+
+                ap_rows = conn.execute(
+                    f"""
+                    SELECT trace_id,
+                           COUNT(*) AS total_ap,
+                           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_ap
+                    FROM approvals
+                    WHERE trace_id IN ({ph})
+                    GROUP BY trace_id
+                    """,
+                    trace_ids,
+                ).fetchall()
+                for ar in ap_rows:
+                    approval_counts[str(ar["trace_id"])] = (
+                        int(ar["pending_ap"] or 0),
+                        int(ar["total_ap"] or 0),
+                    )
+
+        items: list[TracePageItem] = []
+        for r in page_rows:
+            bundle = ExecutionBundle.model_validate_json(r["payload_json"])
+            pend_ap, tot_ap = approval_counts.get(bundle.trace_id, (0, 0))
+            items.append(
+                TracePageItem(
+                    bundle=bundle,
+                    latest_eval=latest_eval_by_tid.get(bundle.trace_id),
+                    has_verifier_errors=(bundle.trace_id in err_tids),
+                    pending_approvals=pend_ap,
+                    total_approvals=tot_ap,
+                )
+            )
+
+        next_cursor = (
+            encode_trace_cursor(str(page_rows[-1]["timestamp"]), str(page_rows[-1]["trace_id"]))
+            if has_more and page_rows
+            else None
+        )
+        return TracePageResponse(
+            items=items,
+            next_cursor=next_cursor,
+            has_more=has_more,
+            total_count=total_count,
+        )

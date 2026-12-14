@@ -50,6 +50,7 @@ class AgentPlugin:
     build_verifier_registry: Callable[[LLMGateway, AgentBundle], VerifierRegistry]
     build_fixer_registry: Callable[[], FixerToolRegistry]
     execute_approved_tool: Callable[[HITLApprovalRecord], Any] | None = None
+    ingest: Callable[[AgentBundle, str | None, str | None], dict[str, Any]] | None = None
 
 
 def _load_object_from_spec(spec: str) -> Any:

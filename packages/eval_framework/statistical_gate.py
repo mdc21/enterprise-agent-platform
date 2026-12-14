@@ -21,6 +21,7 @@ from eval_framework.schemas import (
     AACalibrationRecord,
     AgentBundle,
     BenchmarkReport,
+    CalibrationAnalyticsReport,
     PromotionDecision,
     PromotionVerdict,
     TaskVarianceStats,
@@ -156,6 +157,7 @@ def evaluate_statistical_gate_v2(
     val_candidate: BenchmarkReport,
     *,
     aa_calibration: AACalibrationRecord | None = None,
+    calibration_report: CalibrationAnalyticsReport | None = None,
     bootstrap_seed: int = 42,
 ) -> PromotionDecision:
     """Evaluate Statistical Gate v2 and return a three-outcome PromotionDecision."""
@@ -342,10 +344,48 @@ def evaluate_statistical_gate_v2(
         f"({'PASS' if cost_ok else 'FAIL'}: limit <= +{gate_policy.max_cost_increase_pct:.0%})."
     )
 
+    # 8b. Wave D2: Calibration feeds the gate — drifting or under-labeled LLM judges
+    #     are flagged `judge_unverified` and CANNOT promote silently (requires human override).
+    judge_unverified_verifiers: list[str] = []
+    if calibration_report is not None:
+        llm_specs = [
+            s
+            for s in protected_verifiers
+            if s.enabled and s.kind in ("fast_llm", "cross_model_llm")
+        ]
+        for spec in llm_specs:
+            vid = spec.verifier_id
+            m = calibration_report.uniform_stream.get(vid)
+            if m is None:
+                judge_unverified_verifiers.append(
+                    f"{vid} (0 < {gate_policy.min_calibration_labels} human labels)"
+                )
+            elif m.n_labels < gate_policy.min_calibration_labels:
+                judge_unverified_verifiers.append(
+                    f"{vid} ({m.n_labels} < {gate_policy.min_calibration_labels} human labels)"
+                )
+            elif (
+                m.mae_ci_upper is not None
+                and m.mae_ci_upper > gate_policy.max_judge_mae_tolerance
+            ):
+                judge_unverified_verifiers.append(
+                    f"{vid} (MAE CI upper {m.mae_ci_upper:.4f} > tolerance {gate_policy.max_judge_mae_tolerance:.2f})"
+                )
+
+    judge_unverified = bool(judge_unverified_verifiers)
+    if judge_unverified:
+        requires_human_override = True
+        if validity_status == "valid":
+            validity_status = "judge_unverified"
+        reasons.append(
+            f"Judge calibration unverified (INCONCLUSIVE — requires recorded human override): "
+            f"{', '.join(judge_unverified_verifiers)}."
+        )
+
     # 9. Final Three-Outcome Verdict: promote | reject | inconclusive
     if tampering_detected:
         verdict: PromotionVerdict = "reject"
-    elif validity_status != "valid" or power_status == "insufficient_power":
+    elif validity_status != "valid" or power_status == "insufficient_power" or judge_unverified:
         verdict = "inconclusive"
     elif gain_ok and ci_ok and blocking_ok and relative_ok and latency_ok and cost_ok:
         verdict = "promote"
@@ -373,6 +413,8 @@ def evaluate_statistical_gate_v2(
         power_status=power_status,
         requires_human_override=requires_human_override,
         tampering_detected=tampering_detected,
+        judge_unverified=judge_unverified,
+        judge_unverified_verifiers=judge_unverified_verifiers,
         baseline_evaluator_digest=base_digest,
         candidate_evaluator_digest=cand_digest,
         blocking_regressions=blocking_regressions,

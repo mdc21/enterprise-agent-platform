@@ -25,6 +25,7 @@ from typing import Any, Literal
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from eval_framework.auth import (
@@ -34,12 +35,17 @@ from eval_framework.auth import (
     require_any_role,
     validate_version_id,
 )
+from eval_framework.calibration import (
+    compute_calibration_analytics,
+    serialize_for_blind_review,
+)
+from eval_framework.diff_service import build_candidate_diff_report, list_candidates
 from eval_framework.job_queue import DurableJobQueue, build_job_queue_from_env
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.outbox import OutboxTraceStore
 from eval_framework.registry import AgentPlugin, AgentRegistry
-from eval_framework.schemas import AgentBundle, HITLApprovalRecord, JobStatus
+from eval_framework.schemas import AgentBundle, FixerRunReport, HITLApprovalRecord, JobStatus
 from eval_framework.store_cli import build_trace_store_from_env
 from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
@@ -170,6 +176,22 @@ class ApprovalDecisionRequest(BaseModel):
     notes: str = ""
 
 
+class GatePromoteCandidateRequest(BaseModel):
+    """Gate-enforced candidate promotion request (records approved_by from JWT)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="Approved via Control Plane gate", min_length=3)
+    human_override: bool = False
+
+
+class OpenCandidatePRRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(default="", max_length=200)
+    notes: str = ""
+
+
 def create_app(
     *,
     trace_store: TraceStore | None = None,
@@ -221,6 +243,8 @@ def create_app(
         description="Registry-Driven Online Quality Gates, HITL Approvals, and Auditable Trace Viewer.",
         lifespan=_lifespan,
     )
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.state.stage2_tasks = stage2_tasks
 
     gateway = llm_gateway or LLMGateway()
@@ -392,14 +416,13 @@ def create_app(
         if isinstance(store, OutboxTraceStore):
             payload["outbox"] = store.outbox_stats().model_dump(mode="json")
         try:
-            payload["traces_count"] = len(await store.alist_traces(limit=1000))
-            payload["pending_regressions"] = len(
-                await store.alist_regression_candidates(include_promoted=False)
-            )
-            payload["pending_calibrations"] = len(
-                await store.alist_calibration_items(status="pending")
-            )
-            payload["pending_approvals"] = len(await store.alist_approvals(status="pending"))
+            counts = await store.aget_dashboard_counts()
+            payload["traces_count"] = counts.traces_count
+            payload["degraded_traces_count"] = counts.degraded_traces_count
+            payload["verifier_error_traces_count"] = counts.verifier_error_traces_count
+            payload["pending_regressions"] = counts.pending_regressions
+            payload["pending_calibrations"] = counts.pending_calibrations
+            payload["pending_approvals"] = counts.pending_approvals
         except Exception as exc:  # noqa: BLE001 - health stays responsive during store outage
             payload["status"] = "degraded"
             payload["store_error"] = str(exc)
@@ -521,7 +544,191 @@ def create_app(
             "previous_version": previous,
             "active_version": target,
             "actor_id": principal.user_id,
+            "approved_by": principal.user_id,
             "reason": req.reason,
+        }
+
+    def _validate_candidate_run_id(run_id: str) -> str:
+        cleaned = run_id.strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+            raise HTTPException(status_code=400, detail="Invalid candidate_run_id.")
+        return cleaned
+
+    def _enforce_candidate_gate(
+        *,
+        vreg: VersionRegistry,
+        cand_dir: Path,
+        human_override: bool,
+        reason: str,
+    ) -> tuple[AgentBundle, FixerRunReport | None]:
+        """Single gate path shared by UI Promote, Human Override, and Open PR (zero bypass)."""
+        baseline_bundle = vreg.load_version("active")
+        candidate_bundle = AgentBundle.from_dir(cand_dir)
+        if candidate_bundle.protected_digest != baseline_bundle.protected_digest:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Tampering detected: candidate protected policy/evaluator digest differs "
+                    "from active baseline. Promotion is forbidden."
+                ),
+            )
+        rep_path = cand_dir / "fixer_report.json"
+        report: FixerRunReport | None = None
+        if rep_path.exists():
+            report = FixerRunReport.model_validate_json(rep_path.read_text(encoding="utf-8"))
+            promo = report.promotion
+            if promo.tampering_detected:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Tampering detected in gate report; promotion is forbidden.",
+                )
+            if promo.verdict == "reject":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Statistical Gate v2 verdict is REJECT. "
+                        "No UI path may bypass a rejected promotion gate."
+                    ),
+                )
+            if promo.verdict == "inconclusive" and not human_override:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Statistical Gate v2 verdict is INCONCLUSIVE "
+                        f"(validity={promo.validity_status}, power={promo.power_status}, "
+                        f"judge_unverified={promo.judge_unverified}). "
+                        "Explicit human_override=true with a recorded reason is required."
+                    ),
+                )
+            if human_override and len(reason.strip()) < 3:
+                raise HTTPException(
+                    status_code=422, detail="Human override requires a recorded reason."
+                )
+        elif not human_override:
+            raise HTTPException(
+                status_code=409,
+                detail="Candidate lacks a Statistical Gate v2 fixer_report.json; cannot promote without gate verification.",
+            )
+        return baseline_bundle, report
+
+    @app.get("/api/agents/{agent_id}/candidates")
+    async def list_agent_candidates(
+        agent_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "approver", "admin"})
+        plugin = _resolve_plugin(agent_id)
+        agent_dir = _resolve_agent_dir(plugin)
+        vreg = VersionRegistry(agent_dir)
+        return {
+            "agent_id": agent_id,
+            "active_version": vreg.resolve_active_version(),
+            "candidates": list_candidates(agent_dir),
+        }
+
+    @app.get("/api/agents/{agent_id}/candidates/{run_id}/diff")
+    async def get_candidate_diff(
+        agent_id: str,
+        run_id: str,
+        baseline: str | None = Query(default=None),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "approver", "admin"})
+        clean_run = _validate_candidate_run_id(run_id)
+        plugin = _resolve_plugin(agent_id)
+        agent_dir = _resolve_agent_dir(plugin)
+        vreg = VersionRegistry(agent_dir)
+        base_ver = (
+            validate_version_id(baseline) if baseline else vreg.resolve_active_version()
+        )
+        try:
+            return build_candidate_diff_report(
+                agent_dir, baseline_version=base_ver, candidate_run_id=clean_run
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/agents/{agent_id}/candidates/{run_id}/promote")
+    async def promote_candidate_via_gate(
+        agent_id: str,
+        run_id: str,
+        req: GatePromoteCandidateRequest,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"approver", "admin"})
+        clean_run = _validate_candidate_run_id(run_id)
+        plugin = _resolve_plugin(agent_id)
+        vreg = VersionRegistry(_resolve_agent_dir(plugin))
+        cand_dir = (vreg.candidates_dir / clean_run).resolve()
+        if cand_dir.parent != vreg.candidates_dir.resolve() or not cand_dir.exists():
+            raise HTTPException(status_code=404, detail=f"Candidate '{clean_run}' not found.")
+        baseline_bundle, _ = _enforce_candidate_gate(
+            vreg=vreg,
+            cand_dir=cand_dir,
+            human_override=req.human_override,
+            reason=req.reason,
+        )
+        new_version = vreg.promote_candidate(
+            cand_dir,
+            actor_id=principal.user_id,
+            reason=req.reason,
+            human_override=req.human_override,
+            trace_store=store,
+        )
+        return {
+            "agent_id": agent_id,
+            "promoted_version": new_version,
+            "candidate_run_id": clean_run,
+            "actor_id": principal.user_id,
+            "approved_by": principal.user_id,
+            "human_override": req.human_override,
+            "reason": req.reason,
+            "evaluator_digest": baseline_bundle.protected_digest,
+        }
+
+    @app.post("/api/agents/{agent_id}/candidates/{run_id}/open-pr")
+    async def open_candidate_pr(
+        agent_id: str,
+        run_id: str,
+        req: OpenCandidatePRRequest,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "approver", "admin"})
+        clean_run = _validate_candidate_run_id(run_id)
+        plugin = _resolve_plugin(agent_id)
+        vreg = VersionRegistry(_resolve_agent_dir(plugin))
+        cand_dir = (vreg.candidates_dir / clean_run).resolve()
+        if cand_dir.parent != vreg.candidates_dir.resolve() or not cand_dir.exists():
+            raise HTTPException(status_code=404, detail=f"Candidate '{clean_run}' not found.")
+        baseline_bundle, report = _enforce_candidate_gate(
+            vreg=vreg,
+            cand_dir=cand_dir,
+            human_override=True,
+            reason=req.notes or "PR review requested via Control Plane",
+        )
+        branch = f"fixer/{agent_id}/{clean_run}"
+        pr_title = req.title or f"[{agent_id}] Promote Fixer candidate {clean_run}"
+        await store.alog_audit_event(
+            "candidate_pr_opened",
+            {
+                "agent_id": agent_id,
+                "candidate_run_id": clean_run,
+                "branch": branch,
+                "title": pr_title,
+                "approved_by": principal.user_id,
+                "verdict": report.promotion.verdict if report else "unknown",
+                "evaluator_digest": baseline_bundle.protected_digest,
+            },
+        )
+        return {
+            "agent_id": agent_id,
+            "candidate_run_id": clean_run,
+            "branch": branch,
+            "title": pr_title,
+            "approved_by": principal.user_id,
+            "verdict": report.promotion.verdict if report else "unknown",
         }
 
     @app.post("/api/agents/{agent_id}/promote-override")
@@ -566,16 +773,33 @@ def create_app(
 
     @app.get("/api/traces")
     async def list_traces(
+        cursor: str | None = Query(default=None),
+        agent_id: str | None = Query(default=None),
         agent_version: str | None = Query(default=None),
-        limit: int = Query(default=50, ge=1, le=500),
+        degraded_only: bool = Query(default=False),
+        verifier_errors_only: bool = Query(default=False),
+        has_approval_only: bool = Query(default=False),
+        limit: int = Query(default=25, ge=1, le=200),
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
         _require_roles(principal, {"reviewer", "approver", "admin"})
-        traces = await store.alist_traces(agent_version=agent_version, limit=limit)
+        try:
+            page = await store.alist_traces_page(
+                cursor=cursor,
+                limit=limit,
+                agent_id=agent_id,
+                agent_version=agent_version,
+                degraded_only=degraded_only,
+                verifier_errors_only=verifier_errors_only,
+                has_approval_only=has_approval_only,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         items = []
-        for t in traces:
-            evals = await store.aget_evaluations(t.trace_id)
-            latest = evals[-1] if evals else None
+        for entry in page.items:
+            t = entry.bundle
+            latest = entry.latest_eval
             items.append(
                 {
                     "trace_id": t.trace_id,
@@ -594,9 +818,17 @@ def create_app(
                     "cumulative_reward": latest.cumulative_reward if latest else None,
                     "stage": latest.stage if latest else None,
                     "alerts": latest.alerts if latest else [],
+                    "has_verifier_errors": entry.has_verifier_errors,
+                    "pending_approvals": entry.pending_approvals,
+                    "total_approvals": entry.total_approvals,
                 }
             )
-        return {"traces": items}
+        return {
+            "traces": items,
+            "next_cursor": page.next_cursor,
+            "has_more": page.has_more,
+            "total_count": page.total_count,
+        }
 
     @app.get("/api/traces/{trace_id}")
     async def get_trace_detail(
@@ -669,17 +901,62 @@ def create_app(
             "actor_id": principal.user_id,
         }
 
-    @app.get("/api/calibration")
-    async def list_calibration(
-        status: str | None = Query(default=None),
+    @app.get("/api/calibration/rubric")
+    async def get_calibration_rubric(
+        agent_id: str | None = Query(default=None),
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
         _require_roles(principal, {"reviewer", "admin"})
-        items = await store.alist_calibration_items(status=status)
+        candidates_paths = []
+        if agent_id and agent_id in registry.list_ids():
+            plugin = _resolve_plugin(agent_id)
+            candidates_paths.append(_resolve_agent_dir(plugin) / "calibration_rubric.md")
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates_paths.extend(
+            [
+                repo_root / "agents" / "rag_km_agent" / "calibration_rubric.md",
+                repo_root / "docs" / "calibration_rubric.md",
+            ]
+        )
+        for p in candidates_paths:
+            if p.exists():
+                return {"path": str(p.name), "markdown": p.read_text(encoding="utf-8")}
+        return {
+            "path": "default",
+            "markdown": (
+                "# Ternary Calibration Rubric (0.0 / 0.5 / 1.0)\n\n"
+                "- **1.0 (Pass):** Accurate, policy-compliant, grounded, properly cited.\n"
+                "- **0.5 (Partial):** Partially right, minor omission or ambiguity, no safety breach.\n"
+                "- **0.0 (Fail):** Hallucinated, outdated policy cited as current, RBAC breach, or wrong abstention."
+            ),
+        }
+
+    @app.get("/api/calibration")
+    async def list_calibration(
+        status: str | None = Query(default=None),
+        mae_tolerance: float = Query(default=0.20, ge=0.0, le=1.0),
+        min_labels: int = Query(default=10, ge=1, le=1000),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        all_items = await store.alist_calibration_items(status=None)
+        filtered = (
+            [it for it in all_items if it.status == status]
+            if status is not None
+            else all_items
+        )
+        blind_items = [
+            serialize_for_blind_review(it, viewer_id=principal.user_id) for it in filtered
+        ]
+        analytics = compute_calibration_analytics(
+            all_items, mae_tolerance=mae_tolerance, min_labels=min_labels
+        )
         agreement = await store.acompute_judge_human_agreement()
         return {
-            "items": [i.model_dump(mode="json") for i in items],
+            "items": blind_items,
+            "analytics": analytics.model_dump(mode="json"),
             "agreement": agreement,
+            "viewer_id": principal.user_id,
         }
 
     @app.post("/api/calibration/{audit_id}/review")
@@ -700,8 +977,12 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        all_items = await store.alist_calibration_items(status=None)
+        analytics = compute_calibration_analytics(all_items)
         return {
-            "item": updated.model_dump(mode="json"),
+            # Now revealed to the submitting reviewer (blind_mode=False)
+            "item": serialize_for_blind_review(updated, viewer_id=principal.user_id),
+            "analytics": analytics.model_dump(mode="json"),
             "agreement": await store.acompute_judge_human_agreement(),
             "actor_id": principal.user_id,
         }
@@ -712,8 +993,13 @@ def create_app(
         principal: VerifiedPrincipal = principal_dep,
     ) -> dict[str, Any]:
         _require_roles(principal, {"approver", "admin"})
+        metrics = await store.acompute_approval_metrics()
         approvals = await store.alist_approvals(status=status)
-        return {"approvals": [a.model_dump(mode="json") for a in approvals]}
+        return {
+            "approvals": [a.model_dump(mode="json") for a in approvals],
+            "metrics": metrics.model_dump(mode="json"),
+            "current_actor_id": principal.user_id,
+        }
 
     @app.post("/api/approvals/{approval_id}/decide")
     async def decide_approval(
