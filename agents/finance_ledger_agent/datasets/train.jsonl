@@ -1,0 +1,2 @@
+{"id": "fin_train_001", "query": "Check the balance of ACCT-OPS-01.", "category": "balance_lookup", "user_context": {"user_id": "analyst_1", "roles": ["treasury_analyst"]}}
+{"id": "fin_train_002", "query": "Post a $500 credit adjustment to ACCT-OPS-01 for Q4 rebate.", "category": "journal_entry", "user_context": {"user_id": "analyst_1", "roles": ["treasury_analyst"]}}

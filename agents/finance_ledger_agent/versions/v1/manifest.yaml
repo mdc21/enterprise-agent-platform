@@ -1,0 +1,41 @@
+schema_version: "1.0"
+agent_id: finance_ledger_agent
+version: v1
+description: Finance Ledger & Wire Transfer Reference Agent #3 backed by EphemeralSandboxAdapter.
+fallback_message: Unable to execute this treasury ledger operation safely within policy guardrails. Escalated to Treasury Operations.
+execution_profile:
+  mode: interactive
+  blocking_timeout_ms: 800
+  max_revision_retries: 1
+  enable_mid_run_abort: true
+model_routing:
+  generator_model: gemini/gemini-2.5-flash-lite
+  fast_judge_model: groq/llama-3.1-8b-instant
+  cross_model_judge_model: ollama/llama3.1:8b
+  fixer_model: gemini/gemini-2.5-flash-lite
+  temperature: 0.0
+  max_output_tokens: 1024
+  enforce_cross_model_isolation: true
+tool_schemas:
+  get_account_balance:
+    description: Read current USD balance for a treasury ledger account.
+    mutating: false
+    risk_level: low
+    required_roles: []
+    required_params: ["account_id"]
+  post_journal_entry:
+    description: Post a signed debit or credit journal entry to an account.
+    mutating: true
+    risk_level: medium
+    required_roles: ["treasury_analyst", "finance_manager", "admin"]
+    required_params: ["account_id", "delta_usd", "memo"]
+  initiate_wire_transfer:
+    description: Transfer USD funds between two ledger accounts (wires > $5000 require HITL).
+    mutating: true
+    risk_level: high
+    required_roles: ["finance_manager", "admin"]
+    required_params: ["from_account", "to_account", "amount_usd"]
+    policy_limits:
+      amount_usd: 5000.0
+regression_reward_threshold: 0.70
+calibration_sample_rate: 0.10

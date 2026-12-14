@@ -118,7 +118,7 @@ def test_fastapi_gateway_rag_it_crm_traces_regressions_and_calibration(tmp_path:
     agents_res = client.get("/api/agents", headers=_bearer("alice", ["internal"]))
     assert agents_res.status_code == 200
     agent_ids = {a["agent_id"] for a in agents_res.json()["agents"]}
-    assert agent_ids == {"rag_km_agent", "it_crm_agent"}
+    assert {"rag_km_agent", "it_crm_agent"}.issubset(agent_ids)
 
     # 2. Online Gated RAG Chat with verified JWT (PII auto-redacted in persisted trace)
     rag_res = client.post(

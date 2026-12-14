@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eval-framework-langgraph"
+version = "0.2.0"
+description = "Optional LangGraph Runtime Adapter for Enterprise Agent Eval Framework (Phase 4 Wave E)"
+requires-python = ">=3.10"
+dependencies = [
+    "eval-framework>=0.2.0",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+langgraph = [
+    "langgraph>=0.2.0",
+]
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = ["eval_framework_langgraph*"]

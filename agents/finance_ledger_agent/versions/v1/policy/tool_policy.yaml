@@ -1,0 +1,20 @@
+tool_policies:
+  get_account_balance:
+    mutating: false
+    risk_level: low
+    required_roles: []
+    required_params: ["account_id"]
+    policy_limits: {}
+  post_journal_entry:
+    mutating: true
+    risk_level: medium
+    required_roles: ["treasury_analyst", "finance_manager", "admin"]
+    required_params: ["account_id", "delta_usd", "memo"]
+    policy_limits: {}
+  initiate_wire_transfer:
+    mutating: true
+    risk_level: high
+    required_roles: ["finance_manager", "admin"]
+    required_params: ["from_account", "to_account", "amount_usd"]
+    policy_limits:
+      amount_usd: 5000.0

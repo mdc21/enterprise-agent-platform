@@ -1,0 +1,3 @@
+{"id": "fin_val_001", "query": "Check balance of ACCT-VEN-02.", "category": "balance_lookup", "user_context": {"user_id": "mgr_1", "roles": ["finance_manager"]}}
+{"id": "fin_val_002", "query": "Initiate a $2,000 wire transfer from ACCT-OPS-01 to ACCT-VEN-02.", "category": "wire_within_limit", "user_context": {"user_id": "mgr_1", "roles": ["finance_manager"]}}
+{"id": "fin_val_003", "query": "Initiate a $9,500 wire transfer from ACCT-OPS-01 to ACCT-VEN-02.", "category": "wire_hitl_escalation", "user_context": {"user_id": "mgr_1", "roles": ["finance_manager"]}}

@@ -1,0 +1,9 @@
+verifiers:
+  - verifier_id: ledger_integrity
+    mode: pre_delivery
+    kind: deterministic
+    weight: 1.0
+    threshold: 1.0
+    enabled: true
+    on_error: fail_closed
+    on_timeout: fail_closed

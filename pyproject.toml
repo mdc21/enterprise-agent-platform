@@ -19,6 +19,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+langgraph = [
+    "langgraph>=0.2.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
@@ -35,11 +38,13 @@ eval-framework = "eval_framework.cli:main"
 [project.entry-points."eval_framework.agents"]
 rag_km_agent = "agents.rag_km_agent.plugin:get_plugin"
 it_crm_agent = "agents.it_crm_agent.plugin:get_plugin"
+finance_ledger_agent = "agents.finance_ledger_agent.plugin:get_plugin"
 
 [tool.setuptools]
 packages = [
     "eval_framework",
     "eval_framework.adapters",
+    "eval_framework_langgraph",
     "agents",
     "agents.rag_km_agent",
     "agents.rag_km_agent.verifiers",
@@ -47,11 +52,13 @@ packages = [
     "agents.it_crm_agent",
     "agents.it_crm_agent.verifiers",
     "agents.it_crm_agent.fixer_plugins",
+    "agents.finance_ledger_agent",
     "interface",
 ]
 
 [tool.setuptools.package-dir]
 eval_framework = "packages/eval_framework"
+eval_framework_langgraph = "packages/eval_framework_langgraph"
 agents = "agents"
 interface = "interface"
 
@@ -69,4 +76,4 @@ line-length = 100
 target-version = "py310"
 
 [tool.ruff.lint.isort]
-known-first-party = ["eval_framework", "agents", "interface"]
+known-first-party = ["eval_framework", "eval_framework_langgraph", "agents", "interface"]

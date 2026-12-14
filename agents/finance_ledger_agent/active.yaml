@@ -1,0 +1,11 @@
+agent_id: finance_ledger_agent
+active_version: v1
+updated_at: '2026-12-14T00:00:00+00:00'
+updated_by: system
+history:
+- version: v1
+  action: initialize
+  actor_id: system
+  approved_by: system
+  timestamp: '2026-12-14T00:00:00+00:00'
+  reason: Initial Finance Ledger Reference Agent #3 (EphemeralSandboxAdapter)
