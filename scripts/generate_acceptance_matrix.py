@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 PLAN_BULLET_RE = re.compile(
-    r"^\s*-\s*\*\*(T(?:35|4)-[A-Za-z0-9.]+-\d+)\s+\[([UIESCPM])\]\*\*\s*(.+)$"
+    r"^\s*-\s*\*\*(T(?:35|4|5)-[A-Za-z0-9.]+-\d+)\s+\[([UIESCPM])\]\*\*\s*(.+)$"
 )
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,23 +106,30 @@ def collect_marked_acceptance_tests(tests_dir: Path | None = None) -> list[Marke
 def build_acceptance_matrix(
     *,
     plan_path: Path | None = None,
+    phase5_plan_path: Path | None = None,
     tests_dir: Path | None = None,
 ) -> dict[str, Any]:
     plan = parse_acceptance_plan(plan_path)
+    p5_file = phase5_plan_path or (REPO_ROOT / "docs/PHASE5_ACCEPTANCE_TEST_PLAN.md")
+    phase5_plan = parse_acceptance_plan(p5_file) if p5_file.exists() else []
     marked = collect_marked_acceptance_tests(tests_dir)
 
     plan_by_id = {e.test_id: e for e in plan}
+    p5_plan_by_id = {e.test_id: e for e in phase5_plan}
+    combined_plan_ids = set(plan_by_id) | set(p5_plan_by_id)
+
     tests_by_id: dict[str, list[MarkedTest]] = {}
     for mt in marked:
         tests_by_id.setdefault(mt.test_id, []).append(mt)
 
     missing_ids = [e.test_id for e in plan if e.test_id not in tests_by_id]
+    missing_phase5_ids = [e.test_id for e in phase5_plan if e.test_id not in tests_by_id]
     duplicate_ids = sorted(tid for tid, items in tests_by_id.items() if len(items) > 1)
-    unknown_ids = sorted(tid for tid in tests_by_id if tid not in plan_by_id)
+    unknown_ids = sorted(tid for tid in tests_by_id if tid not in combined_plan_ids)
     skipped_ids = sorted(mt.test_id for mt in marked if mt.has_skip_marker)
 
     matrix_rows = []
-    for entry in plan:
+    for entry in plan + phase5_plan:
         matches = tests_by_id.get(entry.test_id, [])
         matrix_rows.append(
             {
@@ -136,12 +143,18 @@ def build_acceptance_matrix(
             }
         )
 
+    p35_4_marked = [m for m in marked if not m.test_id.startswith("T5-")]
+    p5_marked = [m for m in marked if m.test_id.startswith("T5-")]
+
     return {
         "total_plan_ids": len(plan),
         "phase35_count": sum(1 for e in plan if e.test_id.startswith("T35-")),
         "phase4_count": sum(1 for e in plan if e.test_id.startswith("T4-")),
-        "total_marked_tests": len(marked),
+        "phase5_plan_ids": len(phase5_plan),
+        "phase5_implemented_count": len(p5_marked),
+        "total_marked_tests": len(p35_4_marked),
         "missing_ids": missing_ids,
+        "missing_phase5_ids": missing_phase5_ids,
         "duplicate_ids": duplicate_ids,
         "unknown_ids": unknown_ids,
         "skipped_ids": skipped_ids,

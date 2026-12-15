@@ -12,6 +12,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 from typing import Any
 
@@ -39,6 +40,7 @@ class VerifiedPrincipal(BaseModel):
 
     user_id: str
     roles: list[str] = Field(default_factory=list)
+    tenant_id: str = "default"
     issuer: str | None = None
     claims: dict[str, Any] = Field(default_factory=dict)
 
@@ -46,7 +48,10 @@ class VerifiedPrincipal(BaseModel):
         return UserContext(
             user_id=self.user_id,
             roles=list(self.roles),
-            attributes={"issuer": self.issuer} if self.issuer else {},
+            attributes={
+                "tenant_id": self.tenant_id,
+                **({"issuer": self.issuer} if self.issuer else {}),
+            },
         )
 
 
@@ -236,11 +241,136 @@ class TokenVerifier:
         else:
             roles = []
 
+        raw_tenant = payload.get("tenant_id") or payload.get("tid") or "default"
+        tenant_id = str(raw_tenant).strip() or "default"
+
         return VerifiedPrincipal(
             user_id=sub,
             roles=roles,
+            tenant_id=tenant_id,
             issuer=payload.get("iss"),
             claims=payload,
+        )
+
+
+def _hash_api_key(plaintext_key: str) -> str:
+    return hashlib.sha256(plaintext_key.encode("utf-8")).hexdigest()
+
+
+class TenantAPIKeyRecord(BaseModel):
+    """Stored metadata for a hashed tenant-scoped API key (never stores plaintext secret)."""
+
+    key_id: str
+    tenant_id: str
+    key_hash: str
+    scopes: list[str] = Field(default_factory=lambda: ["ingest:otlp"])
+    created_by: str = "system"
+    revoked: bool = False
+    expires_at_epoch: int | None = None
+
+
+class TenantAPIKeyManager:
+    """In-memory / serializable manager for tenant-scoped hashed API keys (R1.1, R7.2)."""
+
+    def __init__(self) -> None:
+        self._records_by_hash: dict[str, TenantAPIKeyRecord] = {}
+        self._records_by_id: dict[str, TenantAPIKeyRecord] = {}
+
+    def issue_key(
+        self,
+        *,
+        tenant_id: str,
+        scopes: list[str] | None = None,
+        created_by: str = "admin",
+        ttl_seconds: int | None = None,
+    ) -> tuple[str, TenantAPIKeyRecord]:
+        clean_tenant = tenant_id.strip()
+        if not clean_tenant:
+            raise ValueError("tenant_id is required when issuing an API key.")
+        key_id = f"ak_{secrets.token_hex(6)}"
+        plaintext = f"eap_{clean_tenant}_{secrets.token_urlsafe(24)}"
+        expires = (int(time.time()) + ttl_seconds) if ttl_seconds is not None else None
+        rec = TenantAPIKeyRecord(
+            key_id=key_id,
+            tenant_id=clean_tenant,
+            key_hash=_hash_api_key(plaintext),
+            scopes=list(scopes or ["ingest:otlp"]),
+            created_by=created_by,
+            expires_at_epoch=expires,
+        )
+        self._records_by_hash[rec.key_hash] = rec
+        self._records_by_id[key_id] = rec
+        return plaintext, rec
+
+    def register_hashed_key(
+        self,
+        *,
+        key_id: str,
+        tenant_id: str,
+        plaintext_or_hash: str,
+        already_hashed: bool = False,
+        scopes: list[str] | None = None,
+        created_by: str = "system",
+    ) -> TenantAPIKeyRecord:
+        khash = plaintext_or_hash if already_hashed else _hash_api_key(plaintext_or_hash)
+        rec = TenantAPIKeyRecord(
+            key_id=key_id,
+            tenant_id=tenant_id.strip() or "default",
+            key_hash=khash,
+            scopes=list(scopes or ["ingest:otlp"]),
+            created_by=created_by,
+        )
+        self._records_by_hash[khash] = rec
+        self._records_by_id[key_id] = rec
+        return rec
+
+    def revoke_key(self, key_id: str) -> bool:
+        rec = self._records_by_id.get(key_id)
+        if rec is None:
+            return False
+        updated = rec.model_copy(update={"revoked": True})
+        self._records_by_id[key_id] = updated
+        self._records_by_hash[updated.key_hash] = updated
+        return True
+
+    def verify_api_key(
+        self,
+        plaintext_key: str | None,
+        *,
+        required_scope: str | None = None,
+        expected_tenant_id: str | None = None,
+    ) -> VerifiedPrincipal:
+        if not plaintext_key or not plaintext_key.strip():
+            raise AuthError("Missing tenant API key.", status_code=401)
+        candidate_hash = _hash_api_key(plaintext_key.strip())
+        matched: TenantAPIKeyRecord | None = None
+        for stored_hash, rec in self._records_by_hash.items():
+            if hmac.compare_digest(candidate_hash, stored_hash):
+                matched = rec
+                break
+        if matched is None:
+            raise AuthError("Invalid API key.", status_code=401)
+        if matched.revoked:
+            raise AuthError("API key has been revoked.", status_code=401)
+        if matched.expires_at_epoch is not None and int(time.time()) > matched.expires_at_epoch:
+            raise AuthError("API key has expired.", status_code=401)
+        if expected_tenant_id and matched.tenant_id != expected_tenant_id:
+            raise AuthError(
+                f"API key tenant mismatch: key belongs to '{matched.tenant_id}', "
+                f"not '{expected_tenant_id}'.",
+                status_code=403,
+            )
+        if required_scope and required_scope not in matched.scopes:
+            raise AuthError(
+                f"API key '{matched.key_id}' lacks required scope '{required_scope}'.",
+                status_code=403,
+            )
+        return VerifiedPrincipal(
+            user_id=f"apikey:{matched.key_id}",
+            roles=["ingestor"],
+            tenant_id=matched.tenant_id,
+            issuer="tenant-api-key",
+            claims={"key_id": matched.key_id, "scopes": matched.scopes},
         )
 
 

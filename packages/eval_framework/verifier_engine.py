@@ -82,9 +82,12 @@ def compute_cumulative_reward(results: list[VerifierResult]) -> tuple[float, flo
 
     - Conditionally skipped verifiers (`skipped=True` and not `errored`) are excluded.
     - Explicitly degraded/fail-open timed-out verifiers (`skipped=True`) are excluded.
+    - Not-evaluatable verifiers (`not_evaluatable=True`, missing artifacts) are excluded.
     - Fail-closed errored verifiers (`skipped=False, errored=True`) stay in the denominator at 0.0.
     """
-    active = [r for r in results if not r.skipped and r.weight > 0.0]
+    active = [
+        r for r in results if not r.skipped and not r.not_evaluatable and r.weight > 0.0
+    ]
     weight_sum = sum(r.weight for r in active)
     if weight_sum <= 0.0:
         return 1.0, 0.0
@@ -145,6 +148,37 @@ class VerifierEngine:
         """Execute a single verifier, returning (result, alerts, degraded_reasons)."""
         alerts: list[str] = []
         degraded_reasons: list[str] = []
+
+        if spec.requires_artifacts:
+            missing_arts = [
+                art
+                for art in spec.requires_artifacts
+                if art not in bundle.domain_artifacts
+                or bundle.domain_artifacts.get(art) in (None, [], {})
+            ]
+            if missing_arts:
+                reason = (
+                    f"not_evaluatable: missing required domain_artifacts {missing_arts}."
+                )
+                alerts.append(f"not_evaluatable:{spec.verifier_id}")
+                return (
+                    VerifierResult(
+                        verifier_id=spec.verifier_id,
+                        mode=spec.mode,
+                        score=0.0,
+                        passed=False,
+                        explanation=reason,
+                        reason_code="NOT_EVALUATABLE_MISSING_ARTIFACTS",
+                        latency_ms=0.0,
+                        skipped=False,
+                        errored=False,
+                        not_evaluatable=True,
+                        weight=spec.weight,
+                        threshold=spec.threshold,
+                    ),
+                    alerts,
+                    degraded_reasons,
+                )
 
         if not verifier.should_run(bundle):
             return (
@@ -453,7 +487,11 @@ class VerifierEngine:
         has_verifier_errors = any(r.errored for r in results)
 
         blocking_results = [
-            r for r in results if r.mode in ("pre_action", "pre_delivery") and not r.skipped
+            r
+            for r in results
+            if r.mode in ("pre_action", "pre_delivery")
+            and not r.skipped
+            and not r.not_evaluatable
         ]
         passed_all_blocking = all(r.passed for r in blocking_results)
 

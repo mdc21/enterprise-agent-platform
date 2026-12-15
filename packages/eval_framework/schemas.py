@@ -17,7 +17,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 CURRENT_SCHEMA_VERSION = "1.0"
-SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0"})
+SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0", "2.0"})
 
 
 def validate_schema_version(value: str) -> str:
@@ -89,6 +89,9 @@ class ModelRoutingConfig(BaseModel):
     fast_judge_model: str
     cross_model_judge_model: str
     fixer_model: str
+    attribution_model: str | None = None
+    simulator_model: str | None = None
+    strict_simulator_provider_isolation: bool = False
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     max_output_tokens: int = Field(default=1024, ge=64, le=16384)
     enforce_cross_model_isolation: bool = True
@@ -100,6 +103,7 @@ class VerifierSpec(BaseModel):
     verifier_id: str
     mode: VerifierMode
     kind: VerifierKind
+    scope: Literal["turn", "session"] = "turn"
     weight: float = Field(ge=0.0, le=10.0)
     threshold: float = Field(ge=0.0, le=1.0)
     enabled: bool = True
@@ -107,6 +111,7 @@ class VerifierSpec(BaseModel):
     on_timeout: FailMode = "fail_closed"
     paired_with: str | None = None
     activation_expression: str | None = None
+    requires_artifacts: list[str] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -498,6 +503,12 @@ class ExecutionBundle(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
     agent_id: str
     agent_version: str
+    tenant_id: str = "default"
+    session_id: str | None = None
+    turn_index: int = 0
+    source_system: str | None = None
+    source_trace_id: str | None = None
+    source_file_digest: str | None = None
     environment: EnvironmentMode = "production"
     task_id: str | None = None
     task_input: str
@@ -530,6 +541,7 @@ class VerifierResult(BaseModel):
     reason_code: str | None = None
     latency_ms: float = 0.0
     skipped: bool = False
+    not_evaluatable: bool = False
     timed_out: bool = False
     errored: bool = False
     weight: float = 0.0
@@ -994,3 +1006,87 @@ class DashboardCounts(BaseModel):
     pending_regressions: int = 0
     pending_calibrations: int = 0
     pending_approvals: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Interoperability (WS1) & Fault Attribution (WS2) Schemas
+# ---------------------------------------------------------------------------
+
+CapabilityLevel = Literal["L0", "L1", "L2", "L3", "L4"]
+AttributionCause = Literal[
+    "INSTRUCTION",
+    "RETRIEVAL",
+    "TOOL",
+    "ENVIRONMENT",
+    "MODEL",
+    "JUDGE",
+    "SPEC",
+    "UNKNOWN",
+]
+AttributionMethod = Literal["deterministic", "counterfactual", "llm", "human"]
+
+ATTRIBUTABLE_NON_AGENT_CAUSES: frozenset[str] = frozenset({"ENVIRONMENT", "JUDGE", "SPEC"})
+
+
+class AttributionCandidate(BaseModel):
+    """Single ranked cause candidate with evidence pointers for a failing trace."""
+
+    cause: AttributionCause
+    confidence: float = Field(ge=0.0, le=1.0)
+    evidence_pointers: list[str] = Field(default_factory=list)
+    method: AttributionMethod = "deterministic"
+    rationale: str = ""
+
+
+class AttributionRecord(BaseModel):
+    """Persisted fault-attribution verdict before any Fixer proposal runs (R2.1–R2.7)."""
+
+    attribution_id: str = Field(default_factory=lambda: str(uuid4()))
+    tenant_id: str = "default"
+    trace_id: str
+    session_id: str | None = None
+    turn_index: int = 0
+    agent_id: str
+    agent_version: str
+    primary_cause: AttributionCause = "UNKNOWN"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    candidates: list[AttributionCandidate] = Field(default_factory=list)
+    method_used: AttributionMethod = "deterministic"
+    excluded_from_fixer: bool = False
+    excluded_from_reward: bool = False
+    human_triage_required: bool = False
+    judge_unverified_discount_applied: bool = False
+    actor_id: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class IngestFidelityReport(BaseModel):
+    """Per-source mapping fidelity & unmapped attribute summary (R1.2)."""
+
+    source_system: str
+    profile_name: str
+    profile_version: str = "1.0"
+    semconv_version: str = "1.29.0"
+    total_traces: int = 0
+    total_spans: int = 0
+    required_fields_present: int = 0
+    required_fields_total: int = 0
+    fidelity_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    unmapped_attribute_counts: dict[str, int] = Field(default_factory=dict)
+    redacted_attribute_count: int = 0
+    dropped_disallowed_attributes: int = 0
+
+
+class AgentCapabilityReport(BaseModel):
+    """Assessed L0–L4 capability level and active/disabled features per agent (R1.9)."""
+
+    agent_id: str
+    capability_level: CapabilityLevel
+    has_traces: bool = False
+    has_verifier_specs: bool = False
+    has_bundle_repo: bool = False
+    has_environment_adapter: bool = False
+    has_datasets: bool = False
+    has_routing_integration: bool = False
+    enabled_features: list[str] = Field(default_factory=list)
+    disabled_features: dict[str, str] = Field(default_factory=dict)

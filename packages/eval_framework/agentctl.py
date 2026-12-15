@@ -35,6 +35,7 @@ from eval_framework.fixer_loop import (
     VarianceBenchmarkRunner,
     load_benchmark_tasks,
 )
+from eval_framework.ingest import TraceIngestor, assess_agent_capability
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.registry import AgentPlugin, AgentRegistry
@@ -69,6 +70,7 @@ AGENT_FIRST_COMMANDS: frozenset[str] = frozenset(
         "ci-gate",
         "aa-check",
         "drift-check",
+        "capability",
     }
 )
 
@@ -731,6 +733,52 @@ def cmd_promote(args: argparse.Namespace, registry: AgentRegistry) -> int:
     return 0
 
 
+def cmd_ingest_traces(args: argparse.Namespace, _registry: AgentRegistry) -> int:
+    store = build_trace_store_from_env(args.store_dir)
+    ingestor = TraceIngestor(trace_store=store)
+    batch = asyncio.run(
+        ingestor.ingest_trace_file(
+            args.file_path,
+            tenant_id=args.tenant,
+            preferred_profile=args.profile,
+        )
+    )
+    print(
+        json.dumps(
+            {
+                "tenant_id": args.tenant,
+                "ingested_count": len(batch.bundles),
+                "skipped_duplicates": batch.skipped_duplicates,
+                "sampled_metadata_only": batch.sampled_metadata_only,
+                "trace_ids": [b.trace_id for b in batch.bundles],
+                "fidelity": batch.fidelity.model_dump(mode="json") if batch.fidelity else None,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_capability(args: argparse.Namespace, registry: AgentRegistry) -> int:
+    try:
+        plugin = registry.get(args.agent_id)
+    except KeyError:
+        plugin = None
+    store = build_trace_store_from_env(args.store_dir)
+    traces = store.list_traces(limit=10)
+    has_traces = any(t.agent_id == args.agent_id for t in traces) or (plugin is not None)
+    cap = assess_agent_capability(
+        args.agent_id,
+        has_traces=has_traces,
+        has_verifier_specs=plugin is not None,
+        has_bundle_repo=plugin is not None,
+        has_environment_adapter=plugin is not None,
+        has_datasets=plugin is not None and plugin.datasets_dir.exists(),
+    )
+    print(json.dumps(cap.model_dump(mode="json"), indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentctl",
@@ -876,6 +924,16 @@ def build_parser() -> argparse.ArgumentParser:
     for ver_name in ("verify-audit", "verify-audit-chain"):
         p_ver = sub.add_parser(ver_name, help="Verify cryptographic hash chain of TraceStore.")
         p_ver.set_defaults(func=cmd_verify_audit_chain)
+
+    p_ing_tr = sub.add_parser("ingest-traces", help="Import OTLP JSON/protobuf/JSONL exported trace files.")
+    p_ing_tr.add_argument("file_path")
+    p_ing_tr.add_argument("--tenant", default="default")
+    p_ing_tr.add_argument("--profile", default=None)
+    p_ing_tr.set_defaults(func=cmd_ingest_traces)
+
+    p_cap = sub.add_parser("capability", help="Assess L0-L4 capability level for a registered agent.")
+    p_cap.add_argument("agent_id")
+    p_cap.set_defaults(func=cmd_capability)
 
     return parser
 

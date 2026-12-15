@@ -96,21 +96,32 @@ class DurableOutboxSpool:
         self.drop_policy: DropPolicy = drop_policy
         self._on_spool_full = on_spool_full
         self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
         self._dropped_count = 0
         self._shipped_count = 0
         self._failed_attempts = 0
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=15000")
-        return conn
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=15000")
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.close()
+                self._conn = None
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outbox_entries (
@@ -178,7 +189,8 @@ class DurableOutboxSpool:
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
         size_bytes = len(payload_json.encode("utf-8"))
 
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             row = conn.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes "
                 "FROM outbox_entries"
@@ -254,7 +266,8 @@ class DurableOutboxSpool:
             return True
 
     def peek_batch(self, limit: int = 50) -> list[OutboxEntry]:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             rows = conn.execute(
                 "SELECT seq, created_at, op_type, payload_json, size_bytes, attempts "
                 "FROM outbox_entries ORDER BY seq ASC LIMIT ?",
@@ -275,7 +288,8 @@ class DurableOutboxSpool:
     def ack(self, seqs: list[int]) -> None:
         if not seqs:
             return
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             placeholders = ",".join("?" for _ in seqs)
             cur = conn.execute(
                 f"DELETE FROM outbox_entries WHERE seq IN ({placeholders})", seqs
@@ -284,7 +298,8 @@ class DurableOutboxSpool:
             self._shipped_count += cur.rowcount
 
     def nack(self, seq: int, error: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             conn.execute(
                 "UPDATE outbox_entries SET attempts = attempts + 1, last_error = ? WHERE seq = ?",
                 (error[:500], seq),
@@ -293,7 +308,8 @@ class DurableOutboxSpool:
             self._failed_attempts += 1
 
     def stats(self) -> OutboxStats:
-        with self._lock, self._connect() as conn:
+        with self._lock:
+            conn = self._get_conn()
             row = conn.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes "
                 "FROM outbox_entries"

@@ -23,13 +23,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from eval_framework.attribution import AttributionStore, FaultAttributionEngine
 from eval_framework.auth import (
     AuthError,
+    TenantAPIKeyManager,
     TokenVerifier,
     VerifiedPrincipal,
     require_any_role,
@@ -40,12 +42,19 @@ from eval_framework.calibration import (
     serialize_for_blind_review,
 )
 from eval_framework.diff_service import build_candidate_diff_report, list_candidates
+from eval_framework.ingest import TraceIngestor, assess_agent_capability
 from eval_framework.job_queue import DurableJobQueue, build_job_queue_from_env
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.outbox import OutboxTraceStore
 from eval_framework.registry import AgentPlugin, AgentRegistry
-from eval_framework.schemas import AgentBundle, FixerRunReport, HITLApprovalRecord, JobStatus
+from eval_framework.schemas import (
+    AgentBundle,
+    AttributionCause,
+    FixerRunReport,
+    HITLApprovalRecord,
+    JobStatus,
+)
 from eval_framework.store_cli import build_trace_store_from_env
 from eval_framework.trace_store import TraceStore
 from eval_framework.verifier_engine import VerifierEngine
@@ -206,6 +215,9 @@ def create_app(
     dataset_dirs_override: dict[str, Path] | None = None,
     agent_dirs_override: dict[str, Path] | None = None,
     approval_executor: ApprovalExecutor | None = None,
+    api_key_manager: TenantAPIKeyManager | None = None,
+    trace_ingestor: TraceIngestor | None = None,
+    attribution_engine: FaultAttributionEngine | None = None,
     max_async_concurrency: int = 8,
 ) -> FastAPI:
     """Create a registry-driven FastAPI app with verified JWT/OIDC auth & graceful drain."""
@@ -250,6 +262,15 @@ def create_app(
     gateway = llm_gateway or LLMGateway()
     verifier = token_verifier or TokenVerifier()
     registry = agent_registry or AgentRegistry()
+    key_mgr = api_key_manager or TenantAPIKeyManager()
+    ingestor = trace_ingestor or TraceIngestor(trace_store=store)
+    attr_store = AttributionStore(
+        getattr(store, "store_dir", None) or Path(".eval_store")
+    )
+    attr_engine = attribution_engine or FaultAttributionEngine(
+        llm_gateway=gateway,
+        attribution_store=attr_store,
+    )
 
     overrides: dict[str, AgentBundle] = dict(bundle_overrides or {})
     if rag_bundle_override is not None:
@@ -1154,6 +1175,182 @@ def create_app(
         events = [json.loads(line) for line in lines[-limit:] if line.strip()]
         events.reverse()
         return {"events": events}
+
+    # ------------------------------------------------------------------
+    # Phase 5 WS1 (OTLP Trace Ingestion) & WS2 (Fault Attribution)
+    # ------------------------------------------------------------------
+
+    def _authenticate_ingest(
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> VerifiedPrincipal:
+        if x_api_key is not None:
+            try:
+                return key_mgr.verify_api_key(x_api_key, required_scope="ingest:otlp")
+            except AuthError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        if authorization and authorization.strip().lower().startswith("apikey "):
+            token = authorization.strip()[7:].strip()
+            try:
+                return key_mgr.verify_api_key(token, required_scope="ingest:otlp")
+            except AuthError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        if authorization:
+            try:
+                return verifier.verify_bearer_header(authorization)
+            except AuthError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        raise HTTPException(status_code=401, detail="Missing tenant API key or bearer token.")
+
+    ingest_principal_dep = Depends(_authenticate_ingest)
+
+    @app.post("/v1/traces")
+    async def receive_otlp_traces(
+        request: Request,
+        profile: str | None = Query(default=None),
+        tenant_id: str | None = Query(default=None),
+        principal: VerifiedPrincipal = ingest_principal_dep,
+    ) -> dict[str, Any]:
+        if tenant_id and tenant_id.strip() != principal.tenant_id:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Tenant mismatch: credentials scoped to '{principal.tenant_id}', "
+                    f"not '{tenant_id}'."
+                ),
+            )
+        raw_body = await request.body()
+        ctype = request.headers.get("content-type", "application/json")
+        try:
+            batch = await ingestor.ingest_otlp_payload(
+                raw_body,
+                tenant_id=principal.tenant_id,
+                content_type=ctype,
+                preferred_profile=profile,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid OTLP trace payload: {exc}") from exc
+        return {
+            "status": "ok",
+            "tenant_id": principal.tenant_id,
+            "ingested_count": len(batch.bundles),
+            "skipped_duplicates": batch.skipped_duplicates,
+            "sampled_metadata_only": batch.sampled_metadata_only,
+            "trace_ids": [b.trace_id for b in batch.bundles],
+            "fidelity": batch.fidelity.model_dump(mode="json") if batch.fidelity else None,
+        }
+
+    @app.post("/api/tenants/{tenant_id}/api-keys")
+    async def issue_tenant_api_key(
+        tenant_id: str,
+        scopes: list[str] | None = None,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"admin"})
+        if principal.tenant_id not in {"default", tenant_id}:
+            raise HTTPException(status_code=403, detail="Cannot issue API key for another tenant.")
+        plaintext, rec = key_mgr.issue_key(
+            tenant_id=tenant_id,
+            scopes=scopes or ["ingest:otlp"],
+            created_by=principal.user_id,
+        )
+        await store.alog_audit_event(
+            "tenant_api_key_issued",
+            {
+                "tenant_id": tenant_id,
+                "key_id": rec.key_id,
+                "scopes": rec.scopes,
+                "actor_id": principal.user_id,
+            },
+        )
+        return {
+            "key_id": rec.key_id,
+            "tenant_id": rec.tenant_id,
+            "api_key": plaintext,
+            "scopes": rec.scopes,
+        }
+
+    @app.get("/api/ingest/fidelity")
+    async def get_ingest_fidelity(
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        reports = ingestor.get_fidelity_reports(tenant_id=principal.tenant_id)
+        return {
+            "tenant_id": principal.tenant_id,
+            "reports": [r.model_dump(mode="json") for r in reports],
+        }
+
+    @app.get("/api/agents/{agent_id}/capability")
+    async def get_agent_capability(
+        agent_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"internal", "reviewer", "approver", "admin"})
+        try:
+            plugin = registry.get(agent_id)
+        except KeyError:
+            plugin = None
+        traces = await store.alist_traces(limit=5)
+        has_traces = any(t.agent_id == agent_id for t in traces)
+        cap = assess_agent_capability(
+            agent_id,
+            has_traces=has_traces or (plugin is not None),
+            has_verifier_specs=plugin is not None,
+            has_bundle_repo=plugin is not None,
+            has_environment_adapter=plugin is not None,
+            has_datasets=plugin is not None and plugin.datasets_dir.exists(),
+            has_routing_integration=False,
+        )
+        return cap.model_dump(mode="json")
+
+    @app.post("/api/traces/{trace_id}/attribute")
+    async def attribute_trace(
+        trace_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        bundle = await store.aget_trace(trace_id)
+        if bundle is None:
+            raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
+        evals = await store.aget_evaluations(trace_id)
+        latest_eval = evals[-1] if evals else None
+        cal_rep = compute_calibration_analytics(store.list_calibration_items())
+        rec = await attr_engine.attribute_failure(
+            bundle,
+            eval_record=latest_eval,
+            unverified_verifier_ids=set(cal_rep.unverified_verifiers),
+        )
+        return rec.model_dump(mode="json")
+
+    @app.get("/api/traces/{trace_id}/attribution")
+    async def get_trace_attribution(
+        trace_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"internal", "reviewer", "approver", "admin"})
+        rec = attr_store.get(trace_id, tenant_id=principal.tenant_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Attribution not found for '{trace_id}'.")
+        return rec.model_dump(mode="json")
+
+    @app.post("/api/traces/{trace_id}/attribution/override")
+    async def override_trace_attribution(
+        trace_id: str,
+        cause: AttributionCause,
+        rationale: str = Query(min_length=3),
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"reviewer", "admin"})
+        rec = attr_engine.record_human_override(
+            trace_id,
+            tenant_id=principal.tenant_id,
+            cause=cause,
+            actor_id=principal.user_id,
+            rationale=rationale,
+            trace_store=store,
+        )
+        return rec.model_dump(mode="json")
 
     return app
 

@@ -1,0 +1,41 @@
+profile_name: crewai
+profile_version: "1.0"
+semconv_version: "1.29.0"
+framework_match:
+  scope_prefixes: ["crewai", "openinference.instrumentation.crewai"]
+  span_attributes: ["crewai.crew.id", "crewai.task.name"]
+span_kinds:
+  turn_root:
+    attributes:
+      openinference.span.kind: ["AGENT", "CREW"]
+      crewai.span.kind: ["crew", "task"]
+  llm_call:
+    attributes:
+      openinference.span.kind: ["LLM"]
+      gen_ai.operation.name: ["chat", "completion"]
+  tool_call:
+    attributes:
+      openinference.span.kind: ["TOOL"]
+      gen_ai.operation.name: ["execute_tool"]
+  retrieval:
+    attributes:
+      openinference.span.kind: ["RETRIEVER"]
+fields:
+  agent_id: ["crewai.agent.role", "gen_ai.agent.name", "service.name"]
+  agent_version: ["gen_ai.agent.version", "service.version"]
+  session_id: ["crewai.crew.id", "gen_ai.conversation.id", "session.id"]
+  task_input: ["crewai.task.description", "gen_ai.prompt", "input.value"]
+  output: ["crewai.task.output", "gen_ai.completion", "output.value"]
+  model_spec: ["gen_ai.request.model", "llm.model_name"]
+  prompt_tokens: ["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens", "llm.token_count.prompt"]
+  completion_tokens: ["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"]
+  cost_usd: ["gen_ai.usage.cost_usd"]
+  tool_name: ["gen_ai.tool.name", "crewai.tool.name", "tool.name"]
+  tool_args: ["gen_ai.tool.call.arguments", "crewai.tool.input", "input.value"]
+  tool_output: ["gen_ai.tool.call.result", "crewai.tool.output", "output.value"]
+  tool_error: ["error.message", "exception.message"]
+artifact_rules:
+  - target_key: retrieved_chunks
+    source_attributes: ["retrieval.documents", "crewai.knowledge.chunks", "eval.retrieved_chunks"]
+  - target_key: final_env_state
+    source_attributes: ["eval.final_env_state", "env.state"]

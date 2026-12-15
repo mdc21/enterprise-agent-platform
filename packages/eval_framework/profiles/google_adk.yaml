@@ -1,0 +1,39 @@
+profile_name: google_adk
+profile_version: "1.0"
+semconv_version: "1.29.0"
+framework_match:
+  scope_prefixes: ["google.adk", "google_adk", "gcp.vertex.agent"]
+  span_attributes: ["gcp.vertex.agent.agent_name", "adk.agent.name"]
+span_kinds:
+  turn_root:
+    attributes:
+      gen_ai.operation.name: ["invoke_agent", "agent_run"]
+      gcp.vertex.agent.span_kind: ["agent_run", "invocation"]
+  llm_call:
+    attributes:
+      gen_ai.operation.name: ["chat", "generate_content"]
+  tool_call:
+    attributes:
+      gen_ai.operation.name: ["execute_tool"]
+  retrieval:
+    attributes:
+      gen_ai.operation.name: ["retrieve", "search"]
+fields:
+  agent_id: ["adk.agent.name", "gcp.vertex.agent.agent_name", "gen_ai.agent.name", "service.name"]
+  agent_version: ["adk.agent.version", "gen_ai.agent.version", "service.version"]
+  session_id: ["gcp.vertex.agent.session_id", "gen_ai.conversation.id", "session.id"]
+  task_input: ["gcp.vertex.agent.invocation_input", "gen_ai.prompt", "input.value"]
+  output: ["gcp.vertex.agent.invocation_output", "gen_ai.completion", "output.value"]
+  model_spec: ["gen_ai.request.model"]
+  prompt_tokens: ["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"]
+  completion_tokens: ["gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens"]
+  cost_usd: ["gen_ai.usage.cost_usd"]
+  tool_name: ["gen_ai.tool.name", "tool.name"]
+  tool_args: ["gcp.vertex.agent.tool_call_args", "gen_ai.tool.call.arguments"]
+  tool_output: ["gcp.vertex.agent.tool_response", "gen_ai.tool.call.result"]
+  tool_error: ["error.message", "exception.message"]
+artifact_rules:
+  - target_key: retrieved_chunks
+    source_attributes: ["gcp.vertex.agent.retrieval_results", "retrieval.documents", "eval.retrieved_chunks"]
+  - target_key: final_env_state
+    source_attributes: ["eval.final_env_state", "gcp.vertex.agent.session_state"]

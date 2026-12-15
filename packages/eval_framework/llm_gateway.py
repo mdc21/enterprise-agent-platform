@@ -238,6 +238,62 @@ def assert_cross_model_isolation(
     return gen_family, judge_family
 
 
+def assert_attribution_isolation(
+    *,
+    generator_model: str,
+    judge_models: list[str] | tuple[str, ...],
+    attribution_model: str,
+    enforce: bool = True,
+) -> str:
+    """Verify Attribution LLM comes from a family distinct from both Generator and Judges (R2.2)."""
+    attr_family = extract_model_family(attribution_model)
+    if not enforce:
+        return attr_family
+    gen_family = extract_model_family(generator_model)
+    if attr_family == gen_family:
+        raise CrossModelIsolationError(
+            f"Attribution model '{attribution_model}' (family={attr_family}) cannot match "
+            f"generator '{generator_model}' (family={gen_family})."
+        )
+    for jm in judge_models:
+        j_family = extract_model_family(jm)
+        if attr_family == j_family:
+            raise CrossModelIsolationError(
+                f"Attribution model '{attribution_model}' (family={attr_family}) cannot match "
+                f"judge '{jm}' (family={j_family})."
+            )
+    return attr_family
+
+
+def assert_simulator_isolation(
+    *,
+    generator_model: str,
+    judge_models: list[str] | tuple[str, ...],
+    simulator_model: str,
+    strict_provider_isolation: bool = False,
+    enforce: bool = True,
+) -> str:
+    """Verify UserSimulator LLM comes from a distinct family (and optionally distinct provider) (R5.3)."""
+    sim_family = extract_model_family(simulator_model)
+    sim_provider, _ = parse_model_spec(simulator_model)
+    if not enforce:
+        return sim_family
+    for label, target in [("generator", generator_model)] + [("judge", j) for j in judge_models]:
+        t_family = extract_model_family(target)
+        t_provider, _ = parse_model_spec(target)
+        if sim_family == t_family:
+            raise CrossModelIsolationError(
+                f"UserSimulator '{simulator_model}' (family={sim_family}) cannot match "
+                f"{label} '{target}' (family={t_family})."
+            )
+        if strict_provider_isolation and sim_provider == t_provider:
+            raise CrossModelIsolationError(
+                f"Strict UserSimulator provider isolation: simulator provider '{sim_provider}' "
+                f"cannot match {label} provider '{t_provider}'."
+            )
+    return sim_family
+
+
 def estimate_cost_usd(provider: str, prompt_tokens: int, completion_tokens: int) -> float:
     in_price, out_price = ESTIMATED_PRICE_PER_1M.get(provider, (0.10, 0.40))
     cost = (prompt_tokens * in_price + completion_tokens * out_price) / 1_000_000.0
