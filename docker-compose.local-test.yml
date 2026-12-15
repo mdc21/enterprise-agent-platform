@@ -1,0 +1,17 @@
+# Local Integration Overlay for `make test-local-docker`
+# Exposes Postgres on 127.0.0.1:5433 and gateway-pg on 127.0.0.1:18000
+# (avoiding local macOS 5432/8000 conflicts) and swaps OTel Collector to
+# infra/otel-collector-local.yaml (zero external Langfuse dependency).
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5433:5432"
+
+  gateway-pg:
+    ports: !override
+      - "127.0.0.1:18000:8000"
+
+  otel-collector:
+    volumes: !override
+      - ./infra/otel-collector-local.yaml:/etc/otelcol-contrib/config.yaml:ro

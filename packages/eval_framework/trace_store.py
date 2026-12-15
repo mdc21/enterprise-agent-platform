@@ -815,6 +815,27 @@ class SQLiteTraceStore(TraceStore):
                 self._jsonl_lock,
             )
 
+    def list_audit_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Read the most recent hash-chained audit events in reverse chronological order."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT seq, timestamp, event_type, payload_json, payload_digest, prev_hash, hash "
+                "FROM audit_events ORDER BY seq DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "seq": int(r["seq"]),
+                "timestamp": r["timestamp"],
+                "event_type": r["event_type"],
+                "payload": json.loads(r["payload_json"]),
+                "payload_digest": r["payload_digest"],
+                "prev_hash": r["prev_hash"],
+                "hash": r["hash"],
+            }
+            for r in rows
+        ]
+
     def verify_audit_chain(self) -> AuditChainVerification:
         """Verify cryptographic hash chain integrity in both SQLite and audit_trail.jsonl."""
         errors: list[str] = []

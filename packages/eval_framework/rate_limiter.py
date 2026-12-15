@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -45,6 +45,7 @@ class TokenBucketRateLimiter:
         min_rps: float = 0.5,
         default_429_cooldown_seconds: float = 0.25,
         limits: dict[tuple[str, str], tuple[float, float]] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.default_rps = max(
             0.1,
@@ -65,13 +66,14 @@ class TokenBucketRateLimiter:
             for (p, m), (rps, burst) in (limits or {}).items()
         }
         self._buckets: dict[tuple[str, str], _BucketState] = {}
+        self._clock = clock or time.monotonic
 
     def _get_bucket(self, provider: str, model_name: str) -> _BucketState:
         key = (provider.strip().lower(), model_name.strip().lower())
         bucket = self._buckets.get(key)
         if bucket is None:
             rps, burst = self._limits.get(key, (self.default_rps, self.default_burst))
-            now = time.monotonic()
+            now = self._clock()
             bucket = _BucketState(
                 configured_rps=rps,
                 effective_rps=rps,
@@ -90,7 +92,7 @@ class TokenBucketRateLimiter:
         while True:
             sleep_for = 0.0
             async with bucket.lock:
-                now = time.monotonic()
+                now = self._clock()
                 if now < bucket.cooldown_until:
                     sleep_for = bucket.cooldown_until - now
                 else:
@@ -143,6 +145,7 @@ class TokenBucketRateLimiter:
             "configured_rps": bucket.configured_rps,
             "effective_rps": bucket.effective_rps,
             "burst": bucket.burst,
+            "tokens_available": round(bucket.tokens, 4),
             "rate_limit_events": bucket.rate_limit_events,
             "total_wait_seconds": round(bucket.total_wait_seconds, 4),
         }

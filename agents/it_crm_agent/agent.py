@@ -49,6 +49,8 @@ class ITCRMAgent:
         version: str = "v1",
         llm_gateway: LLMGateway | None = None,
     ) -> None:
+        if online_gate is None:
+            raise ValueError("online_gate (OnlineGateMiddleware) is required in production mode.")
         self.online_gate = online_gate
         self.bundle = bundle or load_it_crm_bundle(version=version)
         self.domain_config = parse_it_crm_domain_config(self.bundle)

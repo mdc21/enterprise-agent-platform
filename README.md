@@ -111,6 +111,17 @@ uvicorn interface.api:app --reload --port 8000
 ### 4. Run Tests & Linter
 
 ```bash
-pytest -v
-ruff check packages agents tests
+# Offline test suite (unit, integration, security, contract, & 221 acceptance tests)
+pytest -q
+
+# Acceptance coverage matrix check (Phase 3.5 + Phase 4)
+make acceptance-matrix
+make test-acceptance
+
+# Linter & documentation claims check
+make lint
+
+# Live local Docker + PostgreSQL + local OTel Collector integration test
+# (uses docker-compose.yml + docker-compose.local-test.yml; no external Langfuse needed)
+make test-local-docker
 ```

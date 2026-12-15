@@ -18,7 +18,7 @@ from eval_framework.online_gate import (
     PreActionDecision,
     ToolExecutionBlockedError,
 )
-from eval_framework.schemas import AgentBundle, ExecutionBundle
+from eval_framework.schemas import AgentBundle, ExecutionBundle, ToolCallRecord
 
 
 class HITLInterrupt(Exception):
@@ -53,6 +53,8 @@ class GatedToolNode:
         agent_bundle: AgentBundle,
         interrupt_on_hitl: bool = True,
     ) -> None:
+        if online_gate is None:
+            raise ValueError("online_gate (OnlineGateMiddleware) is required on GatedToolNode.")
         self.online_gate = online_gate
         self.raw_tools = dict(raw_tools)
         self.exec_bundle = exec_bundle
@@ -93,7 +95,7 @@ class GatedToolNode:
             out = raw_fn(**arguments, idempotency_key=idem_key) if accepts_idem else raw_fn(**arguments)
             if inspect.isawaitable(out):
                 out = await out
-            # Update the halted tool call record as executed on resume
+            # Update the halted tool call record as executed on resume (or record if resumed in fresh recorder)
             for tc in reversed(self.exec_bundle.tool_calls):
                 if tc.tool_name == tool_name and tc.idempotency_key == idem_key:
                     tc.blocked = False
@@ -101,6 +103,18 @@ class GatedToolNode:
                     tc.reason_code = "HITL_APPROVED"
                     tc.error = None
                     break
+            else:
+                self.exec_bundle.tool_calls.append(
+                    ToolCallRecord(
+                        tool_name=tool_name,
+                        arguments=dict(arguments),
+                        idempotency_key=idem_key or None,
+                        mutating=True,
+                        blocked=False,
+                        output=out,
+                        reason_code="HITL_APPROVED",
+                    )
+                )
             return True, f"Executed `{tool_name}` after HITL approval: {out}", out
 
         guarded_fn = self.guarded_tools.get(tool_name)

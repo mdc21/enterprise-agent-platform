@@ -92,13 +92,28 @@ class PostgresTraceStore(TraceStore):
         conn_factory: Callable[[], Any] | None = None,
         redactor: PIIRedactor | None = None,
         rng: random.Random | None = None,
+        enable_pgvector: bool = False,
     ) -> None:
         self.dsn = dsn or os.getenv("EVAL_POSTGRES_DSN", "")
         self.tenant_id = (tenant_id or os.getenv("EVAL_TENANT_ID") or "default").strip()
         self._conn_factory = conn_factory
         self.redactor = redactor or PIIRedactor()
         self._rng = rng or random.Random()
+        self.enable_pgvector = enable_pgvector
         self._audit_async_lock = asyncio.Lock()
+
+    async def aensure_schema(self) -> None:
+        """Verify pgvector availability if enabled and confirm database connectivity."""
+        async with self._connection() as conn:
+            if self.enable_pgvector:
+                try:
+                    cur = await conn.execute(
+                        "SELECT 1 FROM pg_extension WHERE extname = 'vector'"
+                    )
+                    if await cur.fetchone() is None:
+                        raise RuntimeError("pgvector extension is not installed.")
+                except Exception as exc:
+                    raise RuntimeError(f"pgvector requested but unavailable: {exc}") from exc
 
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[Any]:

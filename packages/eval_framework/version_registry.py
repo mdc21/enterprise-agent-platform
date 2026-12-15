@@ -105,6 +105,18 @@ class VersionRegistry:
         max_num = max(int(v[1:]) for v in existing)
         return f"v{max_num + 1}"
 
+    def allocate_candidate_dir(self, run_id: str) -> Path:
+        """Allocate an isolated candidate directory strictly under `candidates/<run_id>/`."""
+        cleaned = run_id.strip()
+        if not cleaned or not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned) or ".." in cleaned:
+            raise ValueError(f"Invalid candidate run_id '{run_id}': must be a safe identifier.")
+        cand_root = self.candidates_dir.resolve()
+        target = (cand_root / cleaned).resolve()
+        if target.parent != cand_root:
+            raise ValueError(f"Candidate path traversal blocked: '{run_id}'")
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
     def promote_candidate(
         self,
         candidate_dir: Path | str,

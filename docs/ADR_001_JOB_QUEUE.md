@@ -43,3 +43,11 @@ Uses Redis as an in-memory broker/result store with `arq` async workers.
 - **Positive:** Teams deploying `--profile pg` get durable workers, idempotent grading, crash-resumable benchmarks, and a DLQ with **zero additional infrastructure** (no Redis required).
 - **Positive:** Enforcing `UNIQUE (tenant_id, idempotency_key)` on both `eval_jobs` and `evaluations` guarantees that killing a worker mid-run cannot produce duplicate evaluations.
 - **Trade-off:** Workers poll `eval_jobs` on a short configurable interval (e.g., 250–500ms, or `LISTEN/NOTIFY` later); this adds negligible latency compared to async Stage 2 LLM grading (500ms–3s).
+
+---
+
+## Rollback Plan
+
+1. Drain active workers (`worker.stop()`) without dropping pending rows in `eval_jobs`.
+2. Switch runtime execution back to in-process `asyncio` Stage 2 background tasks by setting `EVAL_DURABLE_WORKERS_ENABLED=false` (leaving zero impact on synchronous user requests).
+3. If migrating to Redis + ARQ later, implement `DurableJobQueue` against Redis/ARQ behind `packages/eval_framework/contracts.py` and keep the SQLite/Postgres `eval_jobs` table read-only until drained.
