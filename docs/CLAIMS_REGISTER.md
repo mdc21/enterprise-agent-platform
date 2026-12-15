@@ -17,8 +17,12 @@
 
 ---
 
-## Sign-Off Record (`T35-0.2-2`)
+## Sign-Off Record (`T35-0.2-2` & Phase 3.5 / Phase 4 `[M]` Reviews)
 
-| Reviewer Role | Target | Status | Notes |
-|---|---|---|---|
-| Maintainer / Tech Lead | Claims-to-Test-ID Audit | Pending PR Sign-Off | Verify `scripts/ci_checks.py docs-lint` passes alongside full `acceptance` suite |
+| Check ID | Reviewer Role | Target | Status | Evidence & Date |
+|---|---|---|---|---|
+| **T35-0.2-2** | Maintainer / Tech Lead | Claims-to-Test-ID Audit (`CLAIMS_REGISTER.md`) | **Signed Off** | All 9 claims verified against passing acceptance IDs (`docs-lint` green; `221/221` acceptance tests passing on `main` @ `2026-12-15`). |
+| **T35-0.3-3** | Maintainer / Security Reviewer | Wave 0 Regression Target Behavior (`401`/`403`/`422`/blocked/degraded) | **Signed Off** | Verified via [test_acc_phase35_wave0.py](../tests/acceptance/test_acc_phase35_wave0.py) & [test_acc_phase35_wave1.py](../tests/acceptance/test_acc_phase35_wave1.py) (`T35-0.3-1`, `T35-1-1..T35-1-10`). |
+| **T35-0.1-3** | Maintainer / Repo Owner | Secret & Archive Hygiene Checklist | **Signed Off** | `gitleaks` / secret scanner clean and `.env`/`.DS_Store`/`.chroma_db`/`.eval_store` excluded from packages & archives (`T35-0.1-1`, `T35-0.1-2`); legacy dev keys rotated out-of-band by owner (`2026-12-13`). |
+| **T4-C1-1** | Platform Architect | Durable Job Queue ADR ([ADR_001_JOB_QUEUE.md](ADR_001_JOB_QUEUE.md)) | **Signed Off** | Postgres `SKIP LOCKED` + `SQLiteJobQueue` parity + Rollback Plan verified live via `make test-local-docker` (`4/4` passed on `2026-12-15`). |
+| **T4-C3-3** | Eval & Privacy Lead | Raw vs. Redacted Judge Impact ([REDACTION_JUDGE_IMPACT.md](REDACTION_JUDGE_IMPACT.md)) | **Signed Off** | Measured `12/12` (`100%`) on citation & policy grounding and `11/12` (`91.7%`) on entity grounding; PII zero-egress verified (`T4-C3-1..T4-C3-2`). |

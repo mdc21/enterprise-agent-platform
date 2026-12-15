@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from eval_framework.auth import issue_hs256_token
-from eval_framework.schemas import ExecutionBundle, HITLApprovalRecord, JobRecord, UserContext
+from eval_framework.schemas import ExecutionBundle, HITLApprovalRecord, UserContext
 
 PG_DSN = os.getenv(
     "EVAL_TEST_PG_DSN",
@@ -68,7 +68,7 @@ def test_local_postgres_alembic_skip_locked_and_audit_chain() -> None:
     command.upgrade(alembic_cfg, "head")
 
     tenant = f"docker_it_{uuid4().hex[:8]}"
-    store = PostgresTraceStore(dsn=PG_DSN, tenant_id=tenant, initialize_schema=True)
+    store = PostgresTraceStore(dsn=PG_DSN, tenant_id=tenant)
     bundle = ExecutionBundle(
         agent_id="rag_km_agent",
         agent_version="v1",
@@ -103,18 +103,15 @@ def test_local_postgres_alembic_skip_locked_and_audit_chain() -> None:
 
     async def _check_queue() -> None:
         q = PostgresJobQueue(dsn=PG_DSN, tenant_id=tenant)
-        job = JobRecord(
-            job_type="stage2_grade",
-            ref_id=tid,
-            idempotency_key=f"job-{uuid4().hex[:8]}",
-        )
-        enq, created = await q.enqueue(job)
-        assert created is True
+        idem_k = f"job-{uuid4().hex[:8]}"
+        jid1 = await q.enqueue("stage2_grade", tid, idempotency_key=idem_k)
+        jid2 = await q.enqueue("stage2_grade", tid, idempotency_key=idem_k)
+        assert jid1 == jid2
         c1 = await q.claim_next("worker-1", lease_seconds=30.0)
         c2 = await q.claim_next("worker-2", lease_seconds=30.0)
-        assert c1 is not None and c1.job_id == enq.job_id
+        assert c1 is not None and c1.job_id == jid1
         assert c2 is None
-        await q.ack(enq.job_id, result_summary={"ok": True})
+        await q.ack(jid1, result_summary={"ok": True})
 
     asyncio.run(_check_queue())
 

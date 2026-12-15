@@ -69,6 +69,14 @@ def _decode_json_field(val: Any) -> str:
     return str(val)
 
 
+def _normalize_ts(val: Any) -> str:
+    """Preserve exact ISO-8601 UTC formatting when psycopg3 returns datetime for TIMESTAMPTZ."""
+    if isinstance(val, datetime):
+        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+        return dt.isoformat()
+    return str(val)
+
+
 def _run_sync(coro: Any) -> Any:
     """Bridge async Postgres calls when invoked through legacy sync TraceStore methods."""
     try:
@@ -238,7 +246,7 @@ class PostgresTraceStore(TraceStore):
         expected_seq = 1
         for row in rows:
             seq = int(row["seq"])
-            ts = str(row["timestamp"])
+            ts = _normalize_ts(row["timestamp"])
             ev_type = str(row["event_type"])
             raw_payload = row["payload_json"]
             if isinstance(raw_payload, str):
@@ -304,7 +312,7 @@ class PostgresTraceStore(TraceStore):
             events.append(
                 {
                     "seq": int(r["seq"]),
-                    "timestamp": str(r["timestamp"]),
+                    "timestamp": _normalize_ts(r["timestamp"]),
                     "event_type": str(r["event_type"]),
                     "payload": payload_obj,
                     "payload_digest": str(r["payload_digest"]),
