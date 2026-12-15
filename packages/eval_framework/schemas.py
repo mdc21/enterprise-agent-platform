@@ -805,6 +805,7 @@ class BenchmarkReport(BaseModel):
 class FailureCluster(BaseModel):
     """Grouped low-scoring trajectories sharing a dominant failure mode."""
 
+    cluster_id: str = ""
     failure_mode: str
     verifier_id: str
     affected_trace_ids: list[str]

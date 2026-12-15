@@ -28,6 +28,8 @@ SandboxMode = Literal["sqlite_ephemeral", "docker"]
 class EphemeralSandboxAdapter(EnvironmentAdapter):
     """Async per-trial ephemeral sandbox adapter (SQLite DB or Docker container)."""
 
+    supports_dry_run: bool = True
+
     def __init__(
         self,
         *,

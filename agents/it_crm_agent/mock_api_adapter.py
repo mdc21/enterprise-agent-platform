@@ -59,6 +59,8 @@ class TransientAPIError(RuntimeError):
 class ITCRMMockAPIAdapter(EnvironmentAdapter):
     """Deterministic simulated IT/CRM REST API environment with full state tracking."""
 
+    supports_dry_run: bool = True
+
     def __init__(self, retry_policy: APIRetryPolicy | None = None) -> None:
         self.retry_policy = retry_policy or APIRetryPolicy()
         self._tickets: dict[str, dict[str, Any]] = {}

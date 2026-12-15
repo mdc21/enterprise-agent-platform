@@ -47,6 +47,7 @@ from eval_framework.job_queue import DurableJobQueue, build_job_queue_from_env
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
 from eval_framework.outbox import OutboxTraceStore
+from eval_framework.progressive_delivery import CanaryDeploymentController, DeliveryStrategy
 from eval_framework.registry import AgentPlugin, AgentRegistry
 from eval_framework.schemas import (
     AgentBundle,
@@ -218,6 +219,7 @@ def create_app(
     api_key_manager: TenantAPIKeyManager | None = None,
     trace_ingestor: TraceIngestor | None = None,
     attribution_engine: FaultAttributionEngine | None = None,
+    canary_controller: CanaryDeploymentController | None = None,
     max_async_concurrency: int = 8,
 ) -> FastAPI:
     """Create a registry-driven FastAPI app with verified JWT/OIDC auth & graceful drain."""
@@ -270,6 +272,10 @@ def create_app(
     attr_engine = attribution_engine or FaultAttributionEngine(
         llm_gateway=gateway,
         attribution_store=attr_store,
+    )
+    canary = canary_controller or CanaryDeploymentController(
+        trace_store=store,
+        signing_secret=os.getenv("EVAL_JWT_SECRET") or "dev-routing-signing-secret-32b",
     )
 
     overrides: dict[str, AgentBundle] = dict(bundle_overrides or {})
@@ -1351,6 +1357,58 @@ def create_app(
             trace_store=store,
         )
         return rec.model_dump(mode="json")
+
+    @app.post("/api/deployments/{agent_id}/start")
+    async def start_canary_deployment(
+        agent_id: str,
+        from_version: str = "v1",
+        to_version: str = "v2",
+        tier: int = 0,
+        strategy: DeliveryStrategy = "canary",
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"admin"})
+        try:
+            dep = canary.start_deployment(
+                agent_id=agent_id,
+                from_version=from_version,
+                to_version=to_version,
+                tier=tier,
+                actor_id=principal.user_id,
+                strategy=strategy,
+                tenant_id=principal.tenant_id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return dep.model_dump(mode="json")
+
+    @app.post("/api/deployments/{agent_id}/kill-switch")
+    async def toggle_global_kill_switch(
+        agent_id: str,
+        enabled: bool = True,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"admin"})
+        canary.global_kill_switch = enabled
+        await store.alog_audit_event(
+            "progressive_kill_switch_toggled",
+            {"agent_id": agent_id, "enabled": enabled, "actor_id": principal.user_id},
+        )
+        return {"agent_id": agent_id, "kill_switch": canary.global_kill_switch}
+
+    @app.get("/api/deployments/{agent_id}/policy")
+    async def get_signed_routing_policy(
+        agent_id: str,
+        principal: VerifiedPrincipal = principal_dep,
+    ) -> dict[str, Any]:
+        _require_roles(principal, {"internal", "reviewer", "approver", "admin"})
+        try:
+            pol = canary.get_signed_policy(agent_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"No active deployment policy for '{agent_id}'.") from exc
+        return pol.model_dump(mode="json")
 
     return app
 

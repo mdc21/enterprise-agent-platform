@@ -629,11 +629,9 @@ class LocalRAGEnvironment:
 
 
 class RAGSnapshotAdapter(EnvironmentAdapter):
-    """Pluggable Snapshot Adapter (Functional Spec Sec 4.A / Tech Spec Sec 3.C).
+    """Pluggable Snapshot Adapter (Functional Spec Sec 4.A / Tech Spec Sec 3.C)."""
 
-    Isolates offline benchmark trials against a frozen corpus/index snapshot so
-    prompt or config improvements are measured without live knowledge-base drift.
-    """
+    supports_dry_run: bool = True
 
     def __init__(
         self,

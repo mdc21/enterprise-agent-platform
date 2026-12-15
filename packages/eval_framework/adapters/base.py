@@ -24,6 +24,8 @@ class EnvironmentAdapter(ABC):
     cleanup belongs strictly in `teardown()` / `ateardown()`.
     """
 
+    supports_dry_run: bool = False
+
     @abstractmethod
     def setup(self, task_seed: dict[str, Any]) -> None:
         """Initialize or reset the environment from a deterministic task seed."""
