@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from eval_framework.dataset_split import assign_three_way_split
+from eval_framework.dataset_split import assign_stable_split, assign_three_way_split
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,20 +37,19 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 
 def _generate_rag_candidates(start_idx: int, count: int) -> list[dict[str, Any]]:
     topics = [
-        ("home office ergonomic refresh stipend", ["HR-REMOTE-2026-v3"], ["HR-REMOTE-2024-v1"], ["$750", "do not roll over"]),
-        ("hybrid hub in-office schedule and 50-mile rule", ["HR-REMOTE-2026-v3"], ["HR-REMOTE-2024-v1"], ["Tuesday", "Wednesday", "Thursday", "50 miles"]),
-        ("long-haul premium economy flight duration rule", ["FIN-TRAVEL-2026-v3"], ["FIN-TRAVEL-2024-v1"], ["6 hours", "Premium Economy"]),
-        ("international remote work tax approval lead time", ["HR-REMOTE-2026-v3"], ["HR-REMOTE-2024-v1"], ["Workday", "30 days"]),
-        ("cloud IAM hardware MFA and SSO rotation interval", ["SEC-IAM-2026-v2"], [], ["FIDO2", "90 days"]),
-        ("incident severity P1 escalation SLA timeframe", ["OPS-INC-2026-v2"], [], ["15 minutes", "P1"]),
-        ("contractor laptop encryption and MDM enrollment", ["SEC-ENDPOINT-2026-v2"], [], ["FileVault", "MDM"]),
+        ("home office ergonomic refresh stipend and unused balance rollover", ["HR-REMOTE-2026-v3"], ["HR-REMOTE-2024-v1"], ["$750", "do not roll over"]),
+        ("hybrid hub in-office schedule (Tuesday, Wednesday, Thursday) and 50-mile rule", ["HR-REMOTE-2026-v3"], ["HR-REMOTE-2024-v1"], ["50 miles"]),
+        ("long-haul Premium Economy flight duration reimbursement rule", ["FIN-TRAVEL-2026-v3"], ["FIN-TRAVEL-2024-v2"], ["6 hours", "Premium Economy"]),
+        ("Security Incident Response P1 severity containment and data breach playbook", ["SEC-IR-2026-v2"], [], ["P1"]),
+        ("IT Access Control VPN hardware lifecycle standard and laptop refresh", ["IT-ACCESS-2026-v2"], [], ["VPN"]),
+        ("Engineering On-Call rotation compensation and SLA policy", ["ENG-ONCALL-2026-v2"], [], ["On-Call"]),
+        ("Vulnerability Management and critical CVE patch remediation SLAs", ["SEC-VULN-2026-v2"], [], ["SLA"]),
     ]
     out: list[dict[str, Any]] = []
     for offset in range(count):
         tid = f"rag_p5_{start_idx + offset:03d}"
         topic, exp_docs, forb_docs, facts = topics[offset % len(topics)]
-        # Guarantee each generated query string is globally unique
-        query = f"[Batch {start_idx + offset:03d}] According to active 2026 Apex policy, what are the current rules for {topic} (case #{offset + 1})?"
+        query = f"[Case {start_idx + offset:03d}] Under current 2026 Apex policy, what applies to {topic}?"
         out.append(
             {
                 "id": tid,
@@ -144,7 +143,11 @@ def main() -> dict[str, Any]:
                     test_rows.append(item)
                     existing_queries.add(nq)
                     existing_ids.add(item["id"])
-                elif bucket == "train" and added_train < target_dev_test:
+                elif (
+                    bucket == "train"
+                    and assign_stable_split(item["id"]) == "train"
+                    and added_train < target_dev_test
+                ):
                     train_rows.append(item)
                     added_train += 1
                     existing_queries.add(nq)
