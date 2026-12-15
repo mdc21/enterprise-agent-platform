@@ -30,6 +30,7 @@ from eval_framework.calibration import (
     serialize_for_blind_review,
 )
 from eval_framework.cassettes import CassetteStore
+from eval_framework.evidence_pack import verify_evidence_pack
 from eval_framework.fixer_loop import (
     FixerOptimizationLoop,
     VarianceBenchmarkRunner,
@@ -779,6 +780,13 @@ def cmd_capability(args: argparse.Namespace, registry: AgentRegistry) -> int:
     return 0
 
 
+def cmd_verify_pack(args: argparse.Namespace, _registry: AgentRegistry) -> int:
+    raw = Path(args.pack_path).read_text(encoding="utf-8")
+    valid, errors = verify_evidence_pack(raw)
+    print(json.dumps({"valid": valid, "errors": errors, "pack_path": args.pack_path}, indent=2))
+    return 0 if valid else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentctl",
@@ -934,6 +942,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap = sub.add_parser("capability", help="Assess L0-L4 capability level for a registered agent.")
     p_cap.add_argument("agent_id")
     p_cap.set_defaults(func=cmd_capability)
+
+    p_vp = sub.add_parser("verify-pack", help="Verify a signed Audit Evidence Pack JSON offline.")
+    p_vp.add_argument("pack_path")
+    p_vp.set_defaults(func=cmd_verify_pack)
 
     return parser
 

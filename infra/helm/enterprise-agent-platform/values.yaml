@@ -1,0 +1,43 @@
+hostingMode: selfHosted  # selfHosted | vendorHosted
+replicaCount:
+  api: 2
+  worker: 2
+  otlpReceiver: 2
+
+image:
+  repository: ghcr.io/mdc21/enterprise-agent-platform
+  tag: "0.5.0"
+  pullPolicy: IfNotPresent
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+postgres:
+  external: true
+  existingSecret: eval-postgres-credentials
+  rlsEnabled: true
+
+externalSecrets:
+  enabled: true
+  storeName: enterprise-secret-store
+
+autoscaling:
+  worker:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 70
+
+networkPolicy:
+  enabled: true
+  denyCrossNamespace: true
+
+observability:
+  prometheusAlerts: true
+  rpoSecondsTarget: 900
+  rtoSecondsTarget: 3600

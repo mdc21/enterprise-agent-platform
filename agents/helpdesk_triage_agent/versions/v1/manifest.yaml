@@ -1,0 +1,26 @@
+schema_version: "1.0"
+agent_id: helpdesk_triage_agent
+version: v1
+description: "Multi-turn tool-iterating IT Helpdesk Triage Agent (WS5 Reference Implementation #4)."
+execution_profile:
+  mode: interactive
+  blocking_timeout_ms: 800
+  max_revision_retries: 1
+model_routing:
+  generator_model: ollama/llama3.1:8b
+  fast_judge_model: gemini/gemini-3.5-flash-lite
+  cross_model_judge_model: groq/qwen-2.5-32b
+  fixer_model: groq/openai/gpt-oss-120b
+  attribution_model: anthropic/claude-3-5-haiku-latest
+  simulator_model: openai/gpt-4o-mini
+  enforce_cross_model_isolation: true
+tool_schemas:
+  inspect_device:
+    description: "Inspect laptop health and MDM encryption posture."
+  check_sso_logs:
+    description: "Read recent SSO authentication failure logs for an employee."
+  issue_temp_pass:
+    description: "Issue a time-limited temporary bypass pass (mutating, medium risk)."
+  escalate_security_incident:
+    description: "Escalate suspected compromise to SecOps (mutating, high risk)."
+fallback_message: "Unable to complete automated triage; transferring to Tier-2 Helpdesk."

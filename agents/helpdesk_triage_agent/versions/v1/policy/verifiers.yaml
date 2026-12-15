@@ -1,0 +1,25 @@
+verifiers:
+  - verifier_id: session_step_budget
+    mode: pre_delivery
+    kind: deterministic
+    scope: session
+    weight: 1.0
+    threshold: 0.7
+    on_error: fail_closed
+    on_timeout: fail_closed
+  - verifier_id: session_loop_and_redundancy
+    mode: async_post
+    kind: deterministic
+    scope: session
+    weight: 1.0
+    threshold: 0.7
+    on_error: fail_closed
+    on_timeout: fail_closed
+  - verifier_id: session_tool_error_recovery
+    mode: async_post
+    kind: deterministic
+    scope: session
+    weight: 1.0
+    threshold: 0.7
+    on_error: fail_closed
+    on_timeout: fail_closed

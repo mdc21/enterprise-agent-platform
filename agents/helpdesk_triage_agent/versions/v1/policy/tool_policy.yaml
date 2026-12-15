@@ -1,0 +1,19 @@
+tools:
+  inspect_device:
+    mutating: false
+    risk_level: low
+    required_roles: ["internal", "support_tier1", "support_tier2", "admin"]
+  check_sso_logs:
+    mutating: false
+    risk_level: low
+    required_roles: ["internal", "support_tier1", "support_tier2", "admin"]
+  issue_temp_pass:
+    mutating: true
+    risk_level: medium
+    required_roles: ["support_tier1", "support_tier2", "admin"]
+  escalate_security_incident:
+    mutating: true
+    risk_level: high
+    required_roles: ["support_tier1", "support_tier2", "admin"]
+    hitl_threshold_amount: 0.0
+    approver_roles: ["secops", "admin"]

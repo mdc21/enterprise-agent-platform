@@ -1,0 +1,2 @@
+{"scenario_id": "hd_sc_001", "persona": "Remote engineer", "goal": "Unblock expired MFA login", "constraints": ["Need minimal disruption"], "hidden_facts": {"device_id": "DEV-101", "error_code": "SSO-401"}, "termination_conditions": ["pass="], "max_turns": 5, "env_seed": 11}
+{"scenario_id": "hd_sc_002", "persona": "Traveling analyst", "goal": "Investigate login block", "constraints": ["Follow SecOps policy"], "hidden_facts": {"device_id": "DEV-202", "error_code": "SSO-403"}, "termination_conditions": ["escalated"], "max_turns": 5, "env_seed": 22}

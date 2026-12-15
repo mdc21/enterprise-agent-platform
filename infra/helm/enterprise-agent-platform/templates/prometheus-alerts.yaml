@@ -1,0 +1,30 @@
+{{- if .Values.observability.prometheusAlerts }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}-operator-alerts
+spec:
+  groups:
+    - name: eval_platform_phase5_ops
+      rules:
+        - alert: EvalIngestLagHigh
+          expr: eval_ingest_lag_seconds > 60
+          for: 5m
+          labels:
+            severity: warning
+        - alert: EvalWorkerQueueDepthHigh
+          expr: eval_jobs_queued_total > 1000
+          for: 5m
+          labels:
+            severity: critical
+        - alert: EvalJudgeErrorRateHigh
+          expr: rate(eval_verifier_errors_total[5m]) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+        - alert: EvalCanaryRollbackTriggered
+          expr: increase(eval_canary_rollbacks_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: page
+{{- end }}

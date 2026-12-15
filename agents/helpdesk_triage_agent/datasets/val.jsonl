@@ -1,0 +1,2 @@
+{"id": "hd_val_001", "query": "Inspect DEV-101 login SSO-401.", "category": "triage_pass"}
+{"id": "hd_val_002", "query": "Inspect DEV-202 login SSO-403 impossible_travel alert.", "category": "triage_escalate"}

@@ -15,6 +15,9 @@ def test_acceptance_matrix_complete_unique_and_zero_skips() -> None:
     assert matrix["phase4_count"] == 117
     assert matrix["total_plan_ids"] == 221
     assert matrix["missing_ids"] == [], f"Plan IDs missing tests: {matrix['missing_ids']}"
+    assert matrix["missing_phase5_ids"] == [], (
+        f"Phase 5 Plan IDs missing tests: {matrix['missing_phase5_ids']}"
+    )
     assert matrix["duplicate_ids"] == [], f"Duplicate test IDs: {matrix['duplicate_ids']}"
     assert matrix["unknown_ids"] == [], f"Unknown test IDs not in plan: {matrix['unknown_ids']}"
     assert matrix["skipped_ids"] == [], f"Acceptance tests cannot use skip: {matrix['skipped_ids']}"

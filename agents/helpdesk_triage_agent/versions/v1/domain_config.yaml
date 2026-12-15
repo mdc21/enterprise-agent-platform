@@ -1,0 +1,2 @@
+max_turns_per_session: 6
+max_tool_calls_per_turn: 3

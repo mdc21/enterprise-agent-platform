@@ -1,0 +1,9 @@
+agent_id: helpdesk_triage_agent
+active_version: v1
+updated_by: system
+history:
+  - version: v1
+    action: initialize
+    actor_id: system
+    approved_by: system
+    reason: Initial baseline version
