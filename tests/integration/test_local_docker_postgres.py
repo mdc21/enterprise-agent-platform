@@ -156,3 +156,68 @@ def test_local_docker_compose_ps_all_healthy() -> None:
     assert res.returncode == 0, res.stderr
     assert "postgres" in res.stdout
     assert "gateway-pg" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_local_postgres_non_owner_role_enforces_tenant_rls() -> None:
+    """Prove non-superuser PostgreSQL RLS isolates tenant rows under `app.current_tenant_id` (T5-7.2-2)."""
+    psycopg = pytest.importorskip("psycopg")
+    from eval_framework.postgres_store import PostgresTraceStore
+
+    store_a = PostgresTraceStore(dsn=PG_DSN, tenant_id="rls_tenant_a")
+    store_b = PostgresTraceStore(dsn=PG_DSN, tenant_id="rls_tenant_b")
+    await store_a.aensure_schema()
+
+    tid_a = f"rls-a-{uuid4().hex[:8]}"
+    tid_b = f"rls-b-{uuid4().hex[:8]}"
+    await store_a.asave_trace(
+        ExecutionBundle(
+            trace_id=tid_a,
+            tenant_id="rls_tenant_a",
+            agent_id="rag_km_agent",
+            agent_version="v1",
+            task_input="Tenant A secret question",
+            output="Tenant A answer",
+            user_context=UserContext(user_id="alice", roles=["internal"]),
+        )
+    )
+    await store_b.asave_trace(
+        ExecutionBundle(
+            trace_id=tid_b,
+            tenant_id="rls_tenant_b",
+            agent_id="rag_km_agent",
+            agent_version="v1",
+            task_input="Tenant B secret question",
+            output="Tenant B answer",
+            user_context=UserContext(user_id="bob", roles=["internal"]),
+        )
+    )
+
+    async with await psycopg.AsyncConnection.connect(PG_DSN) as conn:
+        await conn.execute(
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'eval_app_rls') THEN
+                    CREATE ROLE eval_app_rls NOINHERIT LOGIN PASSWORD 'eval_app_rls_pass';
+                END IF;
+            END $$;
+            """
+        )
+        await conn.execute("GRANT USAGE ON SCHEMA public TO eval_app_rls")
+        await conn.execute("GRANT SELECT ON trace_revisions TO eval_app_rls")
+        await conn.execute("SET LOCAL ROLE eval_app_rls")
+        # Query as non-owner role with NO app.current_tenant_id -> cannot read rls_tenant_a or rls_tenant_b
+        cur0 = await conn.execute(
+            "SELECT trace_id FROM trace_revisions WHERE trace_id IN (%s, %s)",
+            (tid_a, tid_b),
+        )
+        assert await cur0.fetchall() == []
+        # Switch tenant context -> sees ONLY own tenant's rows
+        await conn.execute("SELECT set_config('app.current_tenant_id', 'rls_tenant_a', true)")
+        cur_a = await conn.execute(
+            "SELECT trace_id FROM trace_revisions WHERE trace_id IN (%s, %s)",
+            (tid_a, tid_b),
+        )
+        rows_a = [r[0] for r in await cur_a.fetchall()]
+        assert rows_a == [tid_a]

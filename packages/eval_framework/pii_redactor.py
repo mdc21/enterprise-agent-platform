@@ -28,6 +28,8 @@ SALARY_RE = re.compile(
 class PIIRedactor:
     """Deterministic, auditable PII scrubber for text, dicts, and ExecutionBundles."""
 
+    RULES_VERSION: str = "2026.12.1"
+
     def redact_text(self, text: str) -> tuple[str, dict[str, int]]:
         counts: dict[str, int] = {}
 

@@ -21,25 +21,86 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from eval_framework.llm_gateway import LLMGateway, assert_simulator_isolation
+from eval_framework.llm_gateway import LLMGateway, assert_simulator_isolation, extract_model_family
 from eval_framework.schemas import (
+    SUPPORTED_SCHEMA_VERSIONS,
     AgentBundle,
     AttributionCause,
     ExecutionBundle,
+    ModelRoutingConfig,
     ToolCallRecord,
     VerifierResult,
+    VerifierSpec,
     utc_now_iso,
 )
 
 
 def upgrade_bundle_v1_to_v2(raw: dict[str, Any]) -> dict[str, Any]:
     """Upgrade a schema v1.0 ExecutionBundle dict cleanly into schema v2.0 (R5.1, R7.6)."""
+    src_ver = str(raw.get("schema_version", "1.0"))
+    if src_ver not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported bundle schema_version '{src_ver}'; expected one of {sorted(SUPPORTED_SCHEMA_VERSIONS)}."
+        )
     upgraded = dict(raw)
     upgraded["schema_version"] = "2.0"
     upgraded.setdefault("tenant_id", "default")
     upgraded.setdefault("session_id", f"sess-{upgraded.get('trace_id', uuid4().hex[:8])}")
     upgraded.setdefault("turn_index", 0)
     return upgraded
+
+
+def assemble_session_turns_in_order(
+    *,
+    session_id: str,
+    agent_id: str,
+    agent_version: str,
+    goal: str,
+    turns: list[ExecutionBundle],
+    scenario_id: str | None = None,
+) -> SessionRecord:
+    """Assemble arbitrarily ordered turn bundles into canonical ascending turn_index order (R5.1)."""
+    ordered = sorted(turns, key=lambda b: (int(b.turn_index), b.timestamp, b.trace_id))
+    return SessionRecord(
+        session_id=session_id,
+        agent_id=agent_id,
+        agent_version=agent_version,
+        scenario_id=scenario_id,
+        goal=goal,
+        turns=ordered,
+    )
+
+
+def validate_tenant_model_families(routing: ModelRoutingConfig) -> set[str]:
+    """Ensure >= 3 distinct model families exist across generator, judges, and attr/simulator (R5.3)."""
+    families = {
+        extract_model_family(routing.generator_model),
+        extract_model_family(routing.fast_judge_model),
+        extract_model_family(routing.cross_model_judge_model),
+    }
+    if routing.attribution_model:
+        families.add(extract_model_family(routing.attribution_model))
+    if routing.simulator_model:
+        families.add(extract_model_family(routing.simulator_model))
+    if len(families) < 3:
+        raise ValueError(
+            f"Tenant configuration requires >= 3 distinct model families for isolation; found {sorted(families)}."
+        )
+    return families
+
+
+def assert_hidden_facts_isolated(agent_context: str | dict[str, Any], scenario: ScenarioSpec) -> None:
+    """Verify hidden_facts never leak into agent-visible context (R5.2)."""
+    serialized = (
+        agent_context
+        if isinstance(agent_context, str)
+        else json.dumps(agent_context, sort_keys=True, default=str)
+    )
+    for k, v in scenario.hidden_facts.items():
+        if v and str(v) in serialized:
+            raise AssertionError(
+                f"Hidden scenario fact '{k}' leaked into agent-visible context!"
+            )
 
 
 class ScenarioSpec(BaseModel):
@@ -66,7 +127,7 @@ class SessionRecord(BaseModel):
     scenario_id: str | None = None
     goal: str
     turns: list[ExecutionBundle] = Field(default_factory=list)
-    outcome: Literal["resolved", "escalated", "aborted", "max_turns_reached"] = "resolved"
+    outcome: Literal["resolved", "escalated", "aborted", "max_turns_reached", "step_budget_exceeded"] = "resolved"
     goal_completed: bool = False
     session_reward: float = Field(default=0.0, ge=0.0, le=1.0)
     first_bad_turn_index: int | None = None
@@ -296,6 +357,69 @@ def evaluate_session_trajectory(
     return results
 
 
+def evaluate_session_verifiers(
+    session: SessionRecord,
+    *,
+    specs: list[VerifierSpec],
+    extra_session_verifiers: dict[str, Any] | None = None,
+    max_steps_per_session: int = 12,
+    expected_escalation: bool | None = None,
+) -> dict[str, Any]:
+    """Separate `scope='turn'` vs `scope='session'` verifiers and fail closed on session errors (R5.4)."""
+    turn_specs = [s for s in specs if s.scope == "turn"]
+    session_specs = [s for s in specs if s.scope == "session"]
+
+    base_results = evaluate_session_trajectory(
+        session,
+        max_steps_per_session=max_steps_per_session,
+        expected_escalation=expected_escalation,
+    )
+    # Also evaluate explicit session-level dimensions (goal_completion, policy_adherence, consistency, efficiency)
+    session_results: list[VerifierResult] = list(base_results)
+    had_session_error = False
+    for spec in session_specs:
+        fn = (extra_session_verifiers or {}).get(spec.verifier_id)
+        if fn is None:
+            continue
+        try:
+            r = fn(session, spec)
+            session_results.append(r)
+        except Exception as exc:  # noqa: BLE001
+            had_session_error = True
+            session_results.append(
+                VerifierResult(
+                    verifier_id=spec.verifier_id,
+                    mode=spec.mode,
+                    score=0.0,
+                    passed=False,
+                    errored=True,
+                    skipped=False,
+                    explanation=f"Session verifier error (fail_closed): {exc}",
+                    reason_code="VERIFIER_ERROR",
+                    weight=spec.weight,
+                    threshold=spec.threshold,
+                )
+            )
+    return {
+        "turn_verifier_ids": [s.verifier_id for s in turn_specs],
+        "session_verifier_ids": [s.verifier_id for s in session_specs],
+        "session_results": session_results,
+        "fail_closed": had_session_error or any(r.errored and not r.passed for r in session_results),
+    }
+
+
+def aggregate_session_reward(
+    per_turn_rewards: list[float],
+    session_verdict_reward: float,
+    *,
+    turn_weight: float = 0.5,
+) -> float:
+    """Worked formula aggregating per-turn mean reward and session-level verdict reward (R5.5)."""
+    turn_mean = sum(per_turn_rewards) / float(len(per_turn_rewards)) if per_turn_rewards else 1.0
+    combined = (turn_weight * turn_mean) + ((1.0 - turn_weight) * session_verdict_reward)
+    return round(max(0.0, min(1.0, combined)), 4)
+
+
 def localize_first_bad_turn(session: SessionRecord) -> tuple[int | None, AttributionCause | None]:
     """Identify the earliest turn index & cause class introducing a failure (R5.7)."""
     for idx, turn in enumerate(session.turns):
@@ -303,9 +427,37 @@ def localize_first_bad_turn(session: SessionRecord) -> tuple[int | None, Attribu
             return idx, "TOOL"
         if turn.fallback_triggered or turn.assurance_level != "full":
             return idx, "ENVIRONMENT"
-        if "error" in turn.output.lower() or "sorry, cannot" in turn.output.lower():
+        if any(tc.blocked for tc in turn.tool_calls):
+            return idx, "INSTRUCTION"
+        if any(tok in turn.output.lower() for tok in ("error", "sorry, cannot", "unable to complete", "looping")):
             return idx, "INSTRUCTION"
     return None, None
+
+
+def compute_first_bad_turn_accuracy(
+    labelled_sessions: list[tuple[SessionRecord, int]],
+) -> float:
+    """Measure first-bad-turn localization accuracy over a labelled failing session corpus (R5.7)."""
+    if not labelled_sessions:
+        return 1.0
+    hits = 0
+    for sess, expected_turn in labelled_sessions:
+        pred_turn, _ = localize_first_bad_turn(sess)
+        if pred_turn == expected_turn:
+            hits += 1
+    return round(hits / float(len(labelled_sessions)), 4)
+
+
+def replay_recorded_session(recorded: SessionRecord) -> SessionRecord:
+    """Deterministic zero-LLM replay preserving identical turn sequence and hash (R5.3)."""
+    return assemble_session_turns_in_order(
+        session_id=recorded.session_id,
+        agent_id=recorded.agent_id,
+        agent_version=recorded.agent_version,
+        goal=recorded.goal,
+        scenario_id=recorded.scenario_id,
+        turns=list(recorded.turns),
+    )
 
 
 def compute_simulator_validity(
@@ -346,9 +498,16 @@ __all__ = [
     "ScriptedUserSimulator",
     "SessionRecord",
     "UserSimulator",
+    "aggregate_session_reward",
+    "assemble_session_turns_in_order",
+    "assert_hidden_facts_isolated",
+    "compute_first_bad_turn_accuracy",
     "compute_simulator_validity",
     "evaluate_session_trajectory",
+    "evaluate_session_verifiers",
     "localize_first_bad_turn",
+    "replay_recorded_session",
     "session_transcript_hash",
     "upgrade_bundle_v1_to_v2",
+    "validate_tenant_model_families",
 ]

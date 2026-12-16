@@ -146,6 +146,10 @@ class PostgresTraceStore(TraceStore):
         async with await psycopg.AsyncConnection.connect(
             self.dsn, row_factory=dict_row
         ) as conn:
+            await conn.execute(
+                "SELECT set_config('app.current_tenant_id', %s, false)",
+                (self.tenant_id,),
+            )
             yield conn
 
     # ------------------------------------------------------------------

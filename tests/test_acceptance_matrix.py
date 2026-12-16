@@ -13,6 +13,7 @@ def test_acceptance_matrix_complete_unique_and_zero_skips() -> None:
     matrix = build_acceptance_matrix()
     assert matrix["phase35_count"] == 104
     assert matrix["phase4_count"] == 117
+    assert matrix["phase5_count"] == 231
     assert matrix["total_plan_ids"] == 221
     assert matrix["missing_ids"] == [], f"Plan IDs missing tests: {matrix['missing_ids']}"
     assert matrix["missing_phase5_ids"] == [], (
@@ -28,3 +29,5 @@ def test_acceptance_suite_never_imports_live_provider_sdks() -> None:
         text = py.read_text(encoding="utf-8")
         assert "google.genai" not in text
         assert "api.groq.com" not in text
+        assert "api.github.com" not in text
+        assert "PARTNER_LIVE_SECRET" not in text

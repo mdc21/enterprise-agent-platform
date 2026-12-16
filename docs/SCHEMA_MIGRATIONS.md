@@ -10,6 +10,7 @@ Both core persisted/tracked schemas carry an explicit `schema_version` field:
 | :--- | :--- | :---: | :--- |
 | `AgentManifest` | `agents/<id>/versions/vN/manifest.yaml` | `"1.0"` | Minor additions are additive with defaults; breaking changes bump major (`"2.0"`) and ship a migration helper. |
 | `ExecutionBundle` | `SQLiteTraceStore.trace_revisions` / OTLP exports | `"1.0"` | Backward-compatible readers accept pre-1.0 traces via `migrate_execution_bundle_dict()`. |
+| `AuditEvidencePack` | Signed evidence bundles (`pack_schema_version`) | `"1.0"` | Schema changes bump `pack_schema_version` with migration notes here. |
 
 ## Migration Notes
 

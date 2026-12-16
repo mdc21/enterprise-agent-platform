@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-otlp-receiver
+  labels:
+    app: enterprise-agent-platform
+    component: otlp-receiver
+spec:
+  replicas: {{ .Values.replicaCount.otlpReceiver }}
+  selector:
+    matchLabels:
+      app: enterprise-agent-platform
+      component: otlp-receiver
+  template:
+    metadata:
+      labels:
+        app: enterprise-agent-platform
+        component: otlp-receiver
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: otlp-receiver
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          ports:
+            - containerPort: 4318
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - secretRef:
+                name: {{ .Values.postgres.existingSecret }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-outbox-shipper
+  labels:
+    app: enterprise-agent-platform
+    component: outbox-shipper
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: enterprise-agent-platform
+      component: outbox-shipper
+  template:
+    metadata:
+      labels:
+        app: enterprise-agent-platform
+        component: outbox-shipper
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: outbox-shipper
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["python", "-m", "eval_framework.outbox"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - secretRef:
+                name: {{ .Values.postgres.existingSecret }}
+---
+{{- if not .Values.postgres.external }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-postgres
+spec:
+  serviceName: {{ .Release.Name }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: enterprise-agent-platform
+      component: postgres
+  template:
+    metadata:
+      labels:
+        app: enterprise-agent-platform
+        component: postgres
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+      containers:
+        - name: postgres
+          image: postgres:16.4-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - secretRef:
+                name: {{ .Values.postgres.existingSecret }}
+{{- end }}

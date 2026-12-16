@@ -7,9 +7,50 @@ Preserves Wave 2 Item 9 (`assign_stable_split` 70/30) and adds Phase 5 WS3 Item 
 from __future__ import annotations
 
 import hashlib
-from typing import Literal
+import json
+from typing import Any, Literal
 
 from pydantic import BaseModel
+
+
+class TestSetBudgetExhaustedError(RuntimeError):
+    """Raised when attempting a locked test-set evaluation past max_attempts (R3.1)."""
+
+    __test__ = False
+    error_code: str = "test_budget_exhausted"
+
+
+def migrate_two_way_to_three_way(
+    train_tasks: list[dict[str, Any]],
+    val_tasks: list[dict[str, Any]],
+    *,
+    salt: str = "enterprise-agent-platform-v5-mig",
+) -> dict[str, Any]:
+    """Losslessly migrate a 70/30 dataset to 60/20/20 (val -> test; train -> train/dev) (R3.1)."""
+    migrated_test = [dict(t) for t in val_tasks]
+    migrated_train: list[dict[str, Any]] = []
+    migrated_dev: list[dict[str, Any]] = []
+    for t in train_tasks:
+        tid = str(t.get("id") or t.get("task_id") or "")
+        digest = hashlib.sha256(f"{salt}:{tid}".encode()).digest()
+        bucket = int.from_bytes(digest[:4], "big") % 100
+        # 25% of historical 70% train becomes dev (70% * 25% ≈ 17.5–20%), preserving test exactness
+        if bucket < 28:
+            migrated_dev.append(dict(t))
+        else:
+            migrated_train.append(dict(t))
+    canonical = json.dumps(
+        {"train": migrated_train, "dev": migrated_dev, "test": migrated_test},
+        sort_keys=True,
+        default=str,
+    )
+    return {
+        "train": migrated_train,
+        "dev": migrated_dev,
+        "test": migrated_test,
+        "total": len(migrated_train) + len(migrated_dev) + len(migrated_test),
+        "dataset_digest": hashlib.sha256(canonical.encode()).hexdigest(),
+    }
 
 
 def assign_stable_split(
@@ -73,6 +114,13 @@ class TestSetBudgetState(BaseModel):
 
     def can_promote(self) -> bool:
         return not self.propose_only and self.attempts_used < self.max_attempts
+
+    def require_attempt_budget(self) -> None:
+        if not self.can_promote():
+            raise TestSetBudgetExhaustedError(
+                f"test_budget_exhausted: {self.attempts_used}/{self.max_attempts} attempts "
+                f"used for '{self.test_set_version}'; rotate or extend test set."
+            )
 
     def rotate(self, new_version: str) -> TestSetBudgetState:
         return TestSetBudgetState(

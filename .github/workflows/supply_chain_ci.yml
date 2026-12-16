@@ -51,4 +51,4 @@ jobs:
       - name: Verify n-1 schema upgrade and zero-downtime compatibility
         run: |
           pip install -e "./packages/eval_framework[dev]" -e ".[dev]"
-          pytest -q tests/acceptance/test_acc_phase5d_ws5_ws6_ws7.py -k "t5_ws7_4 or t5_ws5_1"
+          pytest -q tests/acceptance/test_acc_phase5_ws5.py tests/acceptance/test_acc_phase5_ws7.py -k "T5-7.6 or T5-5.1"

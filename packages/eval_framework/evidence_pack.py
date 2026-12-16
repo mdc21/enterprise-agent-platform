@@ -17,7 +17,7 @@ import html
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -28,6 +28,21 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from pydantic import BaseModel, Field
 
 from eval_framework.schemas import utc_now_iso
+
+VALID_PACK_SECTIONS: frozenset[str] = frozenset(
+    {
+        "approvals_and_actor_chain",
+        "attribution_summary",
+        "gate_and_calibration",
+        "deployment_and_audit_chain",
+        "redaction_summary",
+    }
+)
+
+NON_COMPLIANCE_STATEMENT = (
+    "Informational audit evidence pack only; this platform makes no legal or "
+    "regulatory compliance certification claims."
+)
 
 DEFAULT_NIST_AI_RMF_MAPPINGS: list[dict[str, str]] = [
     {
@@ -172,6 +187,8 @@ class AuditEvidencePack(BaseModel):
     pack_schema_version: str = "1.0"
     pack_id: str = ""
     tenant_id: str = "default"
+    scope: Literal["promotion", "deployment", "monthly"] = "promotion"
+    period: str | None = None
     agent_id: str
     agent_version: str
     artifact_digests: dict[str, str] = Field(default_factory=dict)
@@ -184,6 +201,7 @@ class AuditEvidencePack(BaseModel):
     redaction_summary: dict[str, Any] = Field(default_factory=dict)
     audit_chain_verification: dict[str, Any] = Field(default_factory=dict)
     control_mappings: list[dict[str, str]] = Field(default_factory=list)
+    non_compliance_claim_statement: str = NON_COMPLIANCE_STATEMENT
     raw_payloads_included: bool = False
     raw_export_approval_id: str | None = None
     raw_payloads: list[dict[str, Any]] = Field(default_factory=list)
@@ -198,9 +216,26 @@ class AuditEvidencePack(BaseModel):
         return json.dumps(raw, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def validate_control_mappings(mappings: list[dict[str, str]]) -> None:
+    """Validate NIST/customer control mapping templates cleanly, naming offending entries (R6.4)."""
+    if not mappings:
+        raise ValueError("Invalid control mapping template: mappings list cannot be empty.")
+    for idx, entry in enumerate(mappings):
+        cid = str(entry.get("control_id", "")).strip()
+        title = str(entry.get("title", "")).strip()
+        sec = str(entry.get("pack_section", "")).strip()
+        if not cid or not title or sec not in VALID_PACK_SECTIONS:
+            raise ValueError(
+                f"Invalid control mapping entry at index {idx}: control_id={cid!r}, pack_section={sec!r} "
+                f"(valid sections: {sorted(VALID_PACK_SECTIONS)})."
+            )
+
+
 def build_evidence_pack(
     *,
     tenant_id: str = "default",
+    scope: Literal["promotion", "deployment", "monthly"] = "promotion",
+    period: str | None = None,
     agent_id: str,
     agent_version: str,
     artifact_digests: dict[str, str],
@@ -226,8 +261,27 @@ def build_evidence_pack(
             "Exporting raw payloads inside an Audit Evidence Pack requires an explicit approval_id (R6.5)."
         )
 
+    required_sections = {
+        "artifact_digests": artifact_digests,
+        "gate_report": gate_report,
+        "calibration_status": calibration_status,
+        "attribution_summary": attribution_summary,
+        "redaction_summary": redaction_summary,
+        "audit_chain_verification": audit_chain_verification,
+    }
+    for sec_name, sec_val in required_sections.items():
+        if not sec_val:
+            raise ValueError(
+                f"Missing required evidence pack section: '{sec_name}'; no partial pack produced (R6.1)."
+            )
+
+    mappings = list(custom_control_mappings or DEFAULT_NIST_AI_RMF_MAPPINGS)
+    validate_control_mappings(mappings)
+
     base = AuditEvidencePack(
         tenant_id=tenant_id,
+        scope=scope,
+        period=period,
         agent_id=agent_id,
         agent_version=agent_version,
         artifact_digests=dict(artifact_digests),
@@ -239,7 +293,7 @@ def build_evidence_pack(
         incident_rollback_records=list(incident_rollback_records),
         redaction_summary=dict(redaction_summary),
         audit_chain_verification=dict(audit_chain_verification),
-        control_mappings=list(custom_control_mappings or DEFAULT_NIST_AI_RMF_MAPPINGS),
+        control_mappings=mappings,
         raw_payloads_included=include_raw_payloads,
         raw_export_approval_id=raw_export_approval_id if include_raw_payloads else None,
         raw_payloads=list(raw_payloads or []) if include_raw_payloads else [],
@@ -253,6 +307,46 @@ def build_evidence_pack(
     return base.model_copy(
         update={"pack_id": pack_id, "content_digest": digest, "signature": envelope}
     )
+
+
+class EvidenceRetentionManager:
+    """Manages Audit Evidence Pack expiry and legal-hold purge protection (R6.7)."""
+
+    def __init__(self, *, trace_store: Any | None = None) -> None:
+        self.trace_store = trace_store
+        self._records: dict[str, dict[str, Any]] = {}
+
+    def store_pack(self, pack: AuditEvidencePack, *, created_at_epoch: int) -> None:
+        self._records[pack.pack_id] = {
+            "pack": pack,
+            "created_at_epoch": int(created_at_epoch),
+        }
+
+    def set_legal_hold(self, pack_id: str, *, hold: bool) -> AuditEvidencePack:
+        rec = self._records[pack_id]
+        updated = rec["pack"].model_copy(update={"legal_hold": hold})
+        rec["pack"] = updated
+        return updated
+
+    def get(self, pack_id: str) -> AuditEvidencePack | None:
+        rec = self._records.get(pack_id)
+        return rec["pack"] if rec else None
+
+    def purge_expired(self, *, now_epoch: int, retention_days: int) -> list[str]:
+        cutoff = now_epoch - retention_days * 86400
+        purged: list[str] = []
+        for pid in list(self._records):
+            rec = self._records[pid]
+            pack: AuditEvidencePack = rec["pack"]
+            if rec["created_at_epoch"] <= cutoff and not pack.legal_hold:
+                del self._records[pid]
+                purged.append(pid)
+                if self.trace_store is not None:
+                    self.trace_store.log_audit_event(
+                        "evidence_pack_retention_purged",
+                        {"pack_id": pid, "tenant_id": pack.tenant_id, "retention_days": retention_days},
+                    )
+        return purged
 
 
 def verify_evidence_pack(
@@ -307,19 +401,24 @@ def render_evidence_pack_html(pack: AuditEvidencePack) -> str:
         f"<tbody>{controls_rows}</tbody></table>"
         "<h2>Audit Chain Verification</h2>"
         f"<pre>{html.escape(json.dumps(pack.audit_chain_verification, indent=2))}</pre>"
+        f"<p class='disclaimer'>{html.escape(pack.non_compliance_claim_statement)}</p>"
         "</body></html>"
     )
 
 
 __all__ = [
     "DEFAULT_NIST_AI_RMF_MAPPINGS",
+    "NON_COMPLIANCE_STATEMENT",
+    "VALID_PACK_SECTIONS",
     "AuditEvidencePack",
     "ConfiguredKMSKeySigner",
+    "EvidenceRetentionManager",
     "KeySigner",
     "LocalEd25519KeySigner",
     "SignatureEnvelope",
     "build_evidence_pack",
     "render_evidence_pack_html",
+    "validate_control_mappings",
     "verify_ed25519_signature",
     "verify_evidence_pack",
 ]

@@ -150,6 +150,7 @@ def build_acceptance_matrix(
         "total_plan_ids": len(plan),
         "phase35_count": sum(1 for e in plan if e.test_id.startswith("T35-")),
         "phase4_count": sum(1 for e in plan if e.test_id.startswith("T4-")),
+        "phase5_count": len(phase5_plan),
         "phase5_plan_ids": len(phase5_plan),
         "phase5_implemented_count": len(p5_marked),
         "total_marked_tests": len(p35_4_marked),
@@ -176,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     has_errors = any(
         [
             matrix["missing_ids"],
+            matrix["missing_phase5_ids"],
             matrix["duplicate_ids"],
             matrix["unknown_ids"],
             matrix["skipped_ids"],

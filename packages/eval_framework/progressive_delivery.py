@@ -18,12 +18,13 @@ import hmac
 import inspect
 import json
 import math
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from eval_framework.adapters.base import EnvironmentAdapter
 from eval_framework.online_gate import OnlineGateMiddleware
@@ -76,6 +77,19 @@ class RoutingPolicy(BaseModel):
     issued_at_epoch: int = Field(default_factory=lambda: int(time.time()))
     expires_at_epoch: int = Field(default_factory=lambda: int(time.time()) + 3600)
     signature: str = ""
+
+    @model_validator(mode="after")
+    def _validate_weights_sum_100(self) -> RoutingPolicy:
+        if not self.weights or sum(int(v) for v in self.weights.values()) != 100 or any(
+            int(v) < 0 for v in self.weights.values()
+        ):
+            raise ValueError(f"RoutingPolicy weights must be non-negative and sum to 100: {self.weights}")
+        return self
+
+    def validate_versions(self, immutable_versions: set[str]) -> None:
+        for v in self.weights:
+            if v not in immutable_versions:
+                raise ValueError(f"RoutingPolicy references non-existent/mutable version '{v}'.")
 
     def canonical_body(self) -> str:
         raw = self.model_dump(mode="json", exclude={"signature"})
@@ -373,6 +387,8 @@ class DeploymentRecord(BaseModel):
     rollback_elapsed_seconds: float | None = None
     rollback_reason: str | None = None
     owner_notified: bool = False
+    insufficient_data: bool = False
+    holdback_started_epoch: int | None = None
     evidence_snapshots: list[StageEvidenceSnapshot] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
 
@@ -390,6 +406,7 @@ class CanaryDeploymentController:
         self.trace_store = trace_store
         self.signing_secret = signing_secret
         self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
         self._active_by_agent: dict[str, DeploymentRecord] = {}
         self._freeze_windows: list[FreezeWindow] = []
         self.global_kill_switch: bool = False
@@ -506,48 +523,61 @@ class CanaryDeploymentController:
         control: ArmObservationWindow,
         canary: ArmObservationWindow,
         looks_used: int = 1,
+        min_stage_samples: int = 30,
     ) -> tuple[bool, list[str]]:
         """Always-valid sequential comparison checking reward & operational guardrails (R4.4)."""
-        dep = self._active_by_agent[agent_id]
-        th = dep.guardrails
-        breaches: list[str] = []
+        with self._lock:
+            dep = self._active_by_agent[agent_id]
+            if dep.state == "rolled_back":
+                return False, ["already_rolled_back"]
+            if min(control.n, canary.n) < min_stage_samples:
+                dep.insufficient_data = True
+                return True, ["insufficient_data"]
+            dep.insufficient_data = False
+            th = dep.guardrails
+            breaches: list[str] = []
 
-        if control.rewards and canary.rewards:
-            c_mean = sum(control.rewards) / float(len(control.rewards))
-            k_mean = sum(canary.rewards) / float(len(canary.rewards))
-            drop = c_mean - k_mean
-            # Compute pooled standard error and enforce always-valid sequential threshold
-            c_var = sum((x - c_mean) ** 2 for x in control.rewards) / max(1, len(control.rewards) - 1)
-            k_var = sum((x - k_mean) ** 2 for x in canary.rewards) / max(1, len(canary.rewards) - 1)
-            se = math.sqrt((c_var / len(control.rewards)) + (k_var / len(canary.rewards)))
-            z_bound = sequential_boundary_z(looks_used)
-            if drop > th.min_reward_drop and (se == 0.0 or (drop / se) >= z_bound):
-                breaches.append(f"reward_drop:{drop:.4f}>{th.min_reward_drop}")
+            if control.rewards and canary.rewards:
+                c_mean = sum(control.rewards) / float(len(control.rewards))
+                k_mean = sum(canary.rewards) / float(len(canary.rewards))
+                drop = c_mean - k_mean
+                # Compute pooled standard error and enforce always-valid sequential threshold
+                c_var = sum((x - c_mean) ** 2 for x in control.rewards) / max(1, len(control.rewards) - 1)
+                k_var = sum((x - k_mean) ** 2 for x in canary.rewards) / max(1, len(canary.rewards) - 1)
+                se = math.sqrt((c_var / len(control.rewards)) + (k_var / len(canary.rewards)))
+                z_bound = sequential_boundary_z(looks_used)
+                if drop > th.min_reward_drop and (se == 0.0 or (drop / se) >= z_bound):
+                    breaches.append(f"reward_drop:{drop:.4f}>{th.min_reward_drop}")
 
-        n_can = max(1, canary.n)
-        if (canary.blocking_failures / n_can) > th.max_blocking_failure_rate:
-            breaches.append("blocking_failure_rate_exceeded")
-        if (canary.hitl_escalations / n_can) > th.max_hitl_escalation_rate:
-            breaches.append("hitl_escalation_rate_exceeded")
-        if (canary.fallbacks / n_can) > th.max_fallback_rate:
-            breaches.append("fallback_rate_exceeded")
-        if (canary.degraded_assurance / n_can) > th.max_degraded_assurance_rate:
-            breaches.append("degraded_assurance_rate_exceeded")
-        if control.mean_latency_ms > 0 and canary.mean_latency_ms > control.mean_latency_ms * th.max_latency_multiplier:
-            breaches.append("latency_multiplier_exceeded")
-        if control.mean_cost_usd > 0 and canary.mean_cost_usd > control.mean_cost_usd * th.max_cost_multiplier:
-            breaches.append("cost_multiplier_exceeded")
+            n_can = max(1, canary.n)
+            if (canary.blocking_failures / n_can) > th.max_blocking_failure_rate:
+                breaches.append("blocking_failure_rate_exceeded")
+            if (canary.hitl_escalations / n_can) > th.max_hitl_escalation_rate:
+                breaches.append("hitl_escalation_rate_exceeded")
+            if (canary.fallbacks / n_can) > th.max_fallback_rate:
+                breaches.append("fallback_rate_exceeded")
+            if (canary.degraded_assurance / n_can) > th.max_degraded_assurance_rate:
+                breaches.append("degraded_assurance_rate_exceeded")
+            if control.mean_latency_ms > 0 and canary.mean_latency_ms > control.mean_latency_ms * th.max_latency_multiplier:
+                breaches.append("latency_multiplier_exceeded")
+            if control.mean_cost_usd > 0 and canary.mean_cost_usd > control.mean_cost_usd * th.max_cost_multiplier:
+                breaches.append("cost_multiplier_exceeded")
 
-        if breaches:
-            t_start = self._clock()
-            self.trigger_rollback(
-                agent_id,
-                reason="; ".join(breaches),
-                actor_id="canary_monitor",
-                breach_detected_at=t_start,
-            )
-            return False, breaches
-        return True, []
+            if breaches:
+                t_start = self._clock()
+                self._rollback_locked(
+                    agent_id,
+                    reason="; ".join(breaches),
+                    actor_id="canary_monitor",
+                    breach_detected_at=t_start,
+                )
+                return False, breaches
+            return True, []
+
+    def update_guardrails(self, agent_id: str, new_thresholds: CanaryGuardrailThresholds) -> None:
+        """Guardrail thresholds are immutable once deployment starts (R4.4)."""
+        _ = agent_id, new_thresholds
+        raise PermissionError("Guardrail thresholds are immutable after deployment start; create a new deployment.")
 
     def advance_stage(
         self,
@@ -555,56 +585,142 @@ class CanaryDeploymentController:
         *,
         actor_id: str,
         human_approved: bool = False,
+        second_approver_id: str | None = None,
         guardrails_healthy: bool = True,
+        now_epoch: int | None = None,
     ) -> DeploymentRecord:
-        dep = self._active_by_agent[agent_id]
-        if self.global_kill_switch:
-            dep.state = "paused_kill_switch"
-            return dep
-        if not guardrails_healthy:
-            return self.trigger_rollback(agent_id, reason="stage_guardrail_failed", actor_id=actor_id)
-        if dep.current_stage_idx + 1 >= len(dep.stages):
-            return dep
+        with self._lock:
+            dep = self._active_by_agent[agent_id]
+            if dep.state == "rolled_back":
+                return dep
+            if self.global_kill_switch:
+                dep.state = "paused_kill_switch"
+                return dep
+            if dep.insufficient_data:
+                return dep
+            if not guardrails_healthy:
+                return self._rollback_locked(agent_id, reason="stage_guardrail_failed", actor_id=actor_id)
+            if dep.current_stage_idx + 1 >= len(dep.stages):
+                return dep
 
-        next_idx = dep.current_stage_idx + 1
-        next_pct = dep.stages[next_idx]
-        # R4.6: Tier 1+ requires human approval to advance past 25%
-        if dep.tier >= 1 and next_pct > 25 and not human_approved:
-            dep.state = "awaiting_approval"
+            next_idx = dep.current_stage_idx + 1
+            next_pct = dep.stages[next_idx]
+            # R4.6: Tier 1+ requires human approval past 25%; Tier 2 requires distinct second approver
+            if dep.tier >= 1 and next_pct > 25:
+                if not human_approved:
+                    dep.state = "awaiting_approval"
+                    dep.evidence_snapshots.append(
+                        StageEvidenceSnapshot(
+                            stage_pct=dep.stages[dep.current_stage_idx],
+                            action="halt_for_human_approval",
+                            actor_id=actor_id,
+                            metrics={"pending_next_pct": next_pct},
+                        )
+                    )
+                    return dep
+                if dep.tier >= 2 and (not second_approver_id or second_approver_id == actor_id):
+                    raise PermissionError("Tier 2 rollout past 25% requires four-eyes approval from a distinct second approver.")
+
+            dep.current_stage_idx = next_idx
+            if next_pct == 100:
+                hb = dep.holdback_pct
+                dep.weights = {dep.to_version: 100 - hb, dep.from_version: hb}
+                dep.state = "holdback"
+                dep.holdback_started_epoch = int(time.time()) if now_epoch is None else int(now_epoch)
+            else:
+                dep.weights = {dep.to_version: next_pct, dep.from_version: 100 - next_pct}
+                dep.state = "canary_running"
+
             dep.evidence_snapshots.append(
                 StageEvidenceSnapshot(
-                    stage_pct=dep.stages[dep.current_stage_idx],
-                    action="halt_for_human_approval",
+                    stage_pct=next_pct,
+                    action="advance_stage",
                     actor_id=actor_id,
-                    metrics={"pending_next_pct": next_pct},
+                    metrics={"weights": dict(dep.weights)},
                 )
+            )
+            self.trace_store.log_audit_event(
+                "progressive_stage_advanced",
+                {"deployment_id": dep.deployment_id, "stage_pct": next_pct, "actor_id": actor_id},
             )
             return dep
 
-        dep.current_stage_idx = next_idx
-        if next_pct == 100:
-            hb = dep.holdback_pct
-            dep.weights = {dep.to_version: 100 - hb, dep.from_version: hb}
-            dep.state = "holdback"
-        else:
-            dep.weights = {dep.to_version: next_pct, dep.from_version: 100 - next_pct}
-            dep.state = "canary_running"
-
-        dep.evidence_snapshots.append(
-            StageEvidenceSnapshot(
-                stage_pct=next_pct,
-                action="advance_stage",
-                actor_id=actor_id,
-                metrics={"weights": dict(dep.weights)},
+    def retire_holdback(
+        self,
+        agent_id: str,
+        *,
+        actor_id: str,
+        now_epoch: int,
+    ) -> DeploymentRecord:
+        """Retire 1-5% holdback after holdback_days elapse & emit audit event (R4.7)."""
+        with self._lock:
+            dep = self._active_by_agent[agent_id]
+            started = dep.holdback_started_epoch or 0
+            if (now_epoch - started) < dep.holdback_days * 86400:
+                raise RuntimeError("Holdback duration has not yet elapsed.")
+            dep.weights = {dep.to_version: 100}
+            dep.state = "completed"
+            self.trace_store.log_audit_event(
+                "progressive_holdback_retired",
+                {"deployment_id": dep.deployment_id, "agent_id": agent_id, "actor_id": actor_id},
             )
-        )
-        self.trace_store.log_audit_event(
-            "progressive_stage_advanced",
-            {"deployment_id": dep.deployment_id, "stage_pct": next_pct, "actor_id": actor_id},
-        )
-        return dep
+            return dep
+
+    def evaluate_holdback_drift(
+        self,
+        agent_id: str,
+        *,
+        rollout_reward: float,
+        holdback_reward: float,
+        drift_tolerance: float = 0.05,
+    ) -> bool:
+        """Emit drift alert when rollout degrades meaningfully relative to holdback baseline (R4.7)."""
+        diff = holdback_reward - rollout_reward
+        if diff > drift_tolerance:
+            self.notifications.append(
+                {
+                    "event": "holdback_drift_detected",
+                    "agent_id": agent_id,
+                    "drift_delta": round(diff, 4),
+                }
+            )
+            return True
+        return False
+
+    def activate_global_kill_switch(self, *, actor_id: str) -> dict[str, Any]:
+        """Pause all active deployments and emit kill-switch event (R4.8)."""
+        t0 = self._clock()
+        with self._lock:
+            self.global_kill_switch = True
+            paused: list[str] = []
+            for aid, dep in self._active_by_agent.items():
+                if dep.state in {"canary_running", "awaiting_approval", "shadowing"}:
+                    dep.state = "paused_kill_switch"
+                    paused.append(aid)
+            elapsed = round(max(0.0, self._clock() - t0), 4)
+            self.trace_store.log_audit_event(
+                "global_kill_switch_activated",
+                {"actor_id": actor_id, "paused_agents": paused, "elapsed_seconds": elapsed},
+            )
+            return {"paused_agents": paused, "elapsed_seconds": elapsed}
 
     def trigger_rollback(
+        self,
+        agent_id: str,
+        *,
+        reason: str,
+        actor_id: str,
+        breach_detected_at: float | None = None,
+    ) -> DeploymentRecord:
+        with self._lock:
+            return self._rollback_locked(
+                agent_id,
+                reason=reason,
+                actor_id=actor_id,
+                breach_detected_at=breach_detected_at,
+            )
+
+    def _rollback_locked(
         self,
         agent_id: str,
         *,

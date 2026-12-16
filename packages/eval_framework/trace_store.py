@@ -1011,6 +1011,15 @@ class SQLiteTraceStore(TraceStore):
                 """
             )
 
+    def delete_traces(self, trace_ids: list[str]) -> int:
+        """Controlled trace purge for retention expiry (never removes audit_events)."""
+        if not trace_ids:
+            return 0
+        with self._connect() as conn:
+            t_n, _, _, _ = self._delete_trace_ids_controlled(conn, trace_ids)
+            conn.commit()
+            return t_n
+
     def apply_retention_policy(
         self, policy: RetentionPolicy, *, now: datetime | None = None
     ) -> RetentionReport:
@@ -1388,6 +1397,16 @@ class SQLiteTraceStore(TraceStore):
             },
         )
         return redacted.candidate_id
+
+    def is_duplicate_query(self, query: str) -> bool:
+        """Return True if a normalized query already exists in regression_queue or active candidates."""
+        norm = " ".join(query.lower().split())
+        if not norm:
+            return False
+        for cand in self.list_regression_candidates(include_promoted=True):
+            if " ".join(cand.task_input.lower().split()) == norm:
+                return True
+        return False
 
     def list_regression_candidates(
         self, *, include_promoted: bool = False
