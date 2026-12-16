@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from eval_framework.llm_gateway import estimate_cost_usd, parse_model_spec
 from eval_framework.pii_redactor import PIIRedactor
@@ -38,6 +38,47 @@ from eval_framework.telemetry import GEN_AI_SEMCONV_VERSION
 from eval_framework.trace_store import TraceStore
 
 DEFAULT_PROFILES_DIR = Path(__file__).resolve().parent / "profiles"
+SUPPORTED_SEMCONV_VERSIONS: frozenset[str] = frozenset({GEN_AI_SEMCONV_VERSION})
+
+PINNED_GENAI_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
+    {
+        "gen_ai.system",
+        "gen_ai.operation.name",
+        "gen_ai.request.model",
+        "gen_ai.agent.name",
+        "gen_ai.agent.version",
+        "gen_ai.conversation.id",
+        "gen_ai.prompt",
+        "gen_ai.completion",
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+        "gen_ai.usage.prompt_tokens",
+        "gen_ai.usage.completion_tokens",
+        "gen_ai.usage.cost_usd",
+        "gen_ai.tool.name",
+        "gen_ai.tool.call.arguments",
+        "gen_ai.tool.call.result",
+        "gen_ai.tool.arguments",
+        "gen_ai.tool.result",
+    }
+)
+
+PINNED_OPENINFERENCE_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
+    {
+        "openinference.span.kind",
+        "llm.model_name",
+        "llm.token_count.prompt",
+        "llm.token_count.completion",
+        "llm.cost.total",
+        "input.value",
+        "output.value",
+        "tool.name",
+        "tool.parameters",
+        "retrieval.documents",
+    }
+)
 
 REQUIRED_BUNDLE_FIELDS: tuple[str, ...] = (
     "agent_id",
@@ -46,18 +87,38 @@ REQUIRED_BUNDLE_FIELDS: tuple[str, ...] = (
 )
 
 
+class TraceIngestValidationError(ValueError):
+    """Structured OTLP / file ingest validation failure with stable error_code (R1.1)."""
+
+    def __init__(self, error_code: str, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+
+
 # ---------------------------------------------------------------------------
 # Mapping Profile Schema & Loader (R1.3)
 # ---------------------------------------------------------------------------
 
 
 class ArtifactLiftRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     target_key: str
     source_attributes: list[str] = Field(default_factory=list)
+
+    @field_validator("target_key")
+    @classmethod
+    def _non_empty_key(cls, v: str) -> str:
+        if not v or not v.strip() or " " in v.strip():
+            raise ValueError(f"Invalid artifact target_key path '{v}'.")
+        return v.strip()
 
 
 class MappingProfile(BaseModel):
     """Declarative YAML profile converting framework spans into ExecutionBundle (zero code)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     profile_name: str
     profile_version: str = "1.0"
@@ -66,6 +127,17 @@ class MappingProfile(BaseModel):
     span_kinds: dict[str, dict[str, dict[str, list[str]]]] = Field(default_factory=dict)
     fields: dict[str, list[str]] = Field(default_factory=dict)
     artifact_rules: list[ArtifactLiftRule] = Field(default_factory=list)
+
+    @field_validator("fields")
+    @classmethod
+    def _validate_field_paths(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        for field_name, paths in v.items():
+            if not paths:
+                raise ValueError(f"Empty path list for field '{field_name}'.")
+            for p in paths:
+                if not isinstance(p, str) or not p.strip() or ".." in p or p.startswith("."):
+                    raise ValueError(f"Invalid attribute path '{p}' in field '{field_name}'.")
+        return v
 
 
 def load_mapping_profiles(profiles_dir: Path | str | None = None) -> dict[str, MappingProfile]:
@@ -86,15 +158,15 @@ def load_mapping_profiles(profiles_dir: Path | str | None = None) -> dict[str, M
     return loaded
 
 
-def select_mapping_profile(
+def select_mapping_profile_with_match(
     spans: list[dict[str, Any]],
     profiles: dict[str, MappingProfile],
     *,
     preferred_profile: str | None = None,
-) -> MappingProfile:
-    """Match incoming spans to the best declarative YAML mapping profile."""
+) -> tuple[MappingProfile, bool]:
+    """Match incoming spans to the best declarative YAML mapping profile and report match status."""
     if preferred_profile and preferred_profile in profiles:
-        return profiles[preferred_profile]
+        return profiles[preferred_profile], True
 
     scope_names = {
         str(s.get("scope_name", "")).lower()
@@ -105,8 +177,8 @@ def select_mapping_profile(
     for s in spans:
         all_attr_keys.update(str(k) for k in s.get("attributes", {}))
 
-    best_score = -1
-    best_prof = next(iter(profiles.values()))
+    best_score = 0
+    best_prof: MappingProfile | None = None
     for prof in profiles.values():
         score = 0
         for prefix in prof.framework_match.get("scope_prefixes", []):
@@ -119,7 +191,42 @@ def select_mapping_profile(
         if score > best_score:
             best_score = score
             best_prof = prof
-    return best_prof
+    if best_prof is not None and best_score > 0:
+        return best_prof, True
+    fallback = MappingProfile(
+        profile_name="generic_fallback",
+        profile_version="1.0",
+        semconv_version=GEN_AI_SEMCONV_VERSION,
+        fields={
+            "agent_id": ["gen_ai.agent.name", "service.name", "agent.id", "agent"],
+            "agent_version": ["gen_ai.agent.version", "service.version", "agent.version"],
+            "session_id": ["gen_ai.conversation.id", "session.id"],
+            "task_input": ["gen_ai.prompt", "input.value", "prompt", "input"],
+            "output": ["gen_ai.completion", "output.value", "completion", "output"],
+            "model_spec": ["gen_ai.request.model", "llm.model_name", "model"],
+            "prompt_tokens": ["gen_ai.usage.input_tokens", "llm.token_count.prompt"],
+            "completion_tokens": ["gen_ai.usage.output_tokens", "llm.token_count.completion"],
+            "cost_usd": ["gen_ai.usage.cost_usd", "llm.cost.total"],
+            "tool_name": ["gen_ai.tool.name", "tool.name"],
+            "tool_args": ["gen_ai.tool.call.arguments", "tool.parameters", "gen_ai.tool.arguments"],
+            "tool_output": ["gen_ai.tool.call.result", "output.value", "gen_ai.tool.result"],
+            "tool_error": ["error.message", "exception.message"],
+        },
+    )
+    return fallback, False
+
+
+def select_mapping_profile(
+    spans: list[dict[str, Any]],
+    profiles: dict[str, MappingProfile],
+    *,
+    preferred_profile: str | None = None,
+) -> MappingProfile:
+    """Backward-compatible helper returning matched MappingProfile."""
+    prof, _ = select_mapping_profile_with_match(
+        spans, profiles, preferred_profile=preferred_profile
+    )
+    return prof
 
 
 # ---------------------------------------------------------------------------
@@ -380,12 +487,86 @@ class SamplingBudgetConfig:
 
 
 @dataclass
+class PullConnectorConfig:
+    """Conditional read-only pull connector settings (disabled by default per R1.4)."""
+
+    enabled: bool = False
+    backend_name: str = "none"
+
+
+class PullConnector:
+    """Minimal read-only cursor pull connector (only enabled after revisit trigger, R1.4)."""
+
+    def __init__(
+        self,
+        *,
+        ingestor: TraceIngestor,
+        backend: Any,
+        token_scopes: list[str],
+        config: PullConnectorConfig | None = None,
+    ) -> None:
+        cfg = config or PullConnectorConfig(enabled=True, backend_name="custom")
+        if not cfg.enabled:
+            raise RuntimeError("PullConnector is disabled by default configuration (R1.4).")
+        forbidden_write = {"write", "traces:write", "admin", "read_write"}
+        bad_scopes = forbidden_write.intersection({s.strip().lower() for s in token_scopes})
+        if bad_scopes:
+            raise PermissionError(
+                f"PullConnector refused to start with write-capable scope(s): {sorted(bad_scopes)}."
+            )
+        if "traces:read" not in token_scopes:
+            raise PermissionError("PullConnector requires explicit read-only 'traces:read' scope.")
+        self.ingestor = ingestor
+        self.backend = backend
+        self.token_scopes = list(token_scopes)
+        self.config = cfg
+        self.cursor: int = 0
+        self.synced_trace_ids: set[str] = set()
+
+    def sync_incremental(
+        self,
+        *,
+        tenant_id: str,
+        page_size: int = 2,
+        max_pages: int | None = None,
+    ) -> dict[str, Any]:
+        pages = 0
+        ingested = 0
+        duplicates = 0
+        while max_pages is None or pages < max_pages:
+            resp = self.backend.fetch_page(
+                cursor=self.cursor, limit=page_size, token_scopes=self.token_scopes
+            )
+            items = resp.get("items") or []
+            for payload in items:
+                batch = self.ingestor.ingest_otlp(payload, tenant_id=tenant_id)
+                ingested += len(batch.bundles)
+                duplicates += batch.skipped_duplicates
+                for b in batch.bundles:
+                    self.synced_trace_ids.add(b.trace_id)
+            pages += 1
+            next_c = resp.get("next_cursor")
+            if next_c is None:
+                self.cursor = self.cursor + len(items)
+                break
+            self.cursor = int(next_c)
+        return {
+            "cursor": self.cursor,
+            "pages": pages,
+            "ingested": ingested,
+            "skipped_duplicates": duplicates,
+        }
+
+
+@dataclass
 class IngestBatchResult:
     bundles: list[ExecutionBundle] = field(default_factory=list)
     skipped_duplicates: int = 0
     sampled_metadata_only: int = 0
     fidelity: IngestFidelityReport | None = None
     redacted_unmapped: dict[str, dict[str, Any]] = field(default_factory=dict)
+    invalid_line_numbers: list[int] = field(default_factory=list)
+    last_processed_line: int = 0
 
 
 def _deterministic_trace_id(tenant_id: str, source_system: str, source_trace_id: str) -> str:
@@ -430,13 +611,20 @@ class TraceIngestor:
         redactor: PIIRedactor | None = None,
         attribute_allow_list_by_tenant: dict[str, set[str]] | None = None,
         sampling: SamplingBudgetConfig | None = None,
+        pull_connector_config: PullConnectorConfig | None = None,
+        max_payload_bytes: int = 4 * 1024 * 1024,
     ) -> None:
         self.trace_store = trace_store
         self.profiles = profiles if profiles is not None else load_mapping_profiles()
         self.redactor = redactor or PIIRedactor()
         self.attribute_allow_list_by_tenant = dict(attribute_allow_list_by_tenant or {})
         self.sampling = sampling or SamplingBudgetConfig()
+        self.pull_connector_config = pull_connector_config or PullConnectorConfig(enabled=False)
+        self.max_payload_bytes = max_payload_bytes
+        self.rejection_count: int = 0
+        self.rejections_by_code: dict[str, int] = {}
         self._last_fidelity_by_source: dict[str, IngestFidelityReport] = {}
+        self._imported_retention_records: list[dict[str, Any]] = []
 
     def _scrub_value(self, value: Any) -> tuple[Any, int]:
         if isinstance(value, str):
@@ -516,8 +704,20 @@ class TraceIngestor:
         tenant_id: str,
         source_file_digest: str | None,
         used_keys_global: set[str],
+        turn_suffix: str | None = None,
+        profile_matched: bool = True,
+        matched_artifact_rules_global: set[str] | None = None,
     ) -> tuple[ExecutionBundle, dict[str, Any], int, int, bool]:
-        spans_sorted = sorted(spans, key=lambda s: int(s.get("startTimeUnixNano") or 0))
+        spans_sorted = sorted(
+            spans,
+            key=lambda s: (int(s.get("startTimeUnixNano") or 0), str(s.get("spanId", ""))),
+        )
+        span_id_set = {str(s.get("spanId", "")) for s in spans_sorted}
+        has_root_span = any(not str(s.get("parentSpanId") or "").strip() for s in spans_sorted)
+        # Missing parent span is also incomplete when every parentSpanId points outside trace
+        incomplete = (not has_root_span) or any(
+            str(s.get("parentSpanId") or "") not in ("", *span_id_set) for s in spans_sorted
+        )
         merged_attrs: dict[str, Any] = {}
         for sp in spans_sorted:
             merged_attrs.update(sp.get("attributes", {}))
@@ -562,6 +762,8 @@ class TraceIngestor:
         min_start: int | None = None
         max_end: int | None = None
         domain_artifacts: dict[str, Any] = {}
+        matched_artifact_rules: set[str] = set()
+        turn_index_val = int(merged_attrs.get("turn.index", 0) or 0)
 
         for sp in spans_sorted:
             attrs = sp.get("attributes", {})
@@ -582,6 +784,7 @@ class TraceIngestor:
                 val, rk = _lookup_first(attrs, rule.source_attributes, None)
                 if val is not None and rk:
                     used_keys.add(rk)
+                    matched_artifact_rules.add(rule.target_key)
                     if isinstance(val, str) and val.startswith(("[", "{")):
                         try:
                             val = json.loads(val)
@@ -690,11 +893,15 @@ class TraceIngestor:
         }
         unmapped = {k: v for k, v in merged_attrs.items() if k not in known_semantic}
 
+        if matched_artifact_rules_global is not None:
+            matched_artifact_rules_global.update(matched_artifact_rules)
+
         clean_agent_id = str(agent_id).strip() or "external_agent"
         clean_version = str(agent_version).strip() or "v1"
         if not clean_version.startswith("v"):
             clean_version = "v1"
-        det_tid = _deterministic_trace_id(tenant_id, prof.profile_name, source_tid)
+        det_key = f"{source_tid}:{turn_suffix}" if turn_suffix else source_tid
+        det_tid = _deterministic_trace_id(tenant_id, prof.profile_name, det_key)
 
         bundle = ExecutionBundle(
             trace_id=det_tid,
@@ -702,6 +909,7 @@ class TraceIngestor:
             agent_version=clean_version,
             tenant_id=tenant_id,
             session_id=str(session_id) if session_id else None,
+            turn_index=turn_index_val,
             source_system=prof.profile_name,
             source_trace_id=source_tid,
             source_file_digest=source_file_digest,
@@ -722,6 +930,9 @@ class TraceIngestor:
                 "source_trace_id": source_tid,
                 "span_ids": [s["spanId"] for s in spans_sorted],
                 "unmapped_attributes_redacted": unmapped,
+                "incomplete": incomplete,
+                "unprofiled": not profile_matched,
+                "redaction_rules_version": getattr(self.redactor, "RULES_VERSION", "2026.12.1"),
             },
             latency_ms=total_latency_ms,
             token_usage={
@@ -733,6 +944,11 @@ class TraceIngestor:
         )
         return bundle, unmapped, req_present, len(REQUIRED_BUNDLE_FIELDS), has_failure
 
+    def _record_rejection(self, error_code: str, message: str, *, status_code: int = 400) -> None:
+        self.rejection_count += 1
+        self.rejections_by_code[error_code] = self.rejections_by_code.get(error_code, 0) + 1
+        raise TraceIngestValidationError(error_code, message, status_code=status_code)
+
     async def ingest_otlp_payload(
         self,
         raw_payload: bytes | dict[str, Any],
@@ -741,42 +957,105 @@ class TraceIngestor:
         content_type: str = "application/json",
         preferred_profile: str | None = None,
         source_file_digest: str | None = None,
+        max_payload_bytes: int | None = None,
+        fail_before_redact: bool = False,
+        sampling_seed: int = 0,
     ) -> IngestBatchResult:
         """Ingest raw OTLP HTTP JSON or protobuf bytes with PII redaction and idempotent upserts."""
+        limit_bytes = max_payload_bytes if max_payload_bytes is not None else self.max_payload_bytes
         if isinstance(raw_payload, bytes):
-            if "protobuf" in content_type.lower() or raw_payload[:1] == b"\n":
-                otlp_dict = decode_otlp_protobuf(raw_payload)
-            else:
-                otlp_dict = json.loads(raw_payload.decode("utf-8"))
+            if len(raw_payload) > limit_bytes:
+                self._record_rejection(
+                    "payload_too_large",
+                    f"Payload size {len(raw_payload)} bytes exceeds limit {limit_bytes} bytes.",
+                    status_code=413,
+                )
+            try:
+                if "protobuf" in content_type.lower() or raw_payload[:1] == b"\n":
+                    otlp_dict = decode_otlp_protobuf(raw_payload)
+                else:
+                    otlp_dict = json.loads(raw_payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                self._record_rejection(
+                    "malformed_payload",
+                    f"Malformed OTLP payload bytes: {exc}",
+                    status_code=400,
+                )
         else:
+            serialized = json.dumps(raw_payload, default=str).encode("utf-8")
+            if len(serialized) > limit_bytes:
+                self._record_rejection(
+                    "payload_too_large",
+                    f"Payload size {len(serialized)} bytes exceeds limit {limit_bytes} bytes.",
+                    status_code=413,
+                )
             otlp_dict = raw_payload
+
+        if not isinstance(otlp_dict, dict) or not isinstance(otlp_dict.get("resourceSpans"), list):
+            self._record_rejection(
+                "malformed_payload",
+                "Expected OTLP JSON object containing 'resourceSpans' list.",
+                status_code=400,
+            )
+
+        for rs in otlp_dict.get("resourceSpans", []):
+            for ss in rs.get("scopeSpans", []):
+                sc_ver = ss.get("scope", {}).get("version")
+                if sc_ver and str(sc_ver) not in SUPPORTED_SEMCONV_VERSIONS:
+                    self._record_rejection(
+                        "unsupported_semconv_version",
+                        f"Unsupported OpenTelemetry scope/semconv version '{sc_ver}'.",
+                        status_code=400,
+                    )
+
+        # Simulate crash boundary between receipt and redaction (T5-1.5-2: nothing written to disk)
+        if fail_before_redact:
+            raise RuntimeError("Simulated crash before PII redaction stage.")
 
         spans, redact_count, dropped_disallowed = self._flatten_otlp_spans(
             otlp_dict, tenant_id=tenant_id
         )
+        rules_ver = getattr(self.redactor, "RULES_VERSION", "2026.12.1")
         if not spans:
             fidelity = IngestFidelityReport(
                 source_system=preferred_profile or "unknown",
                 profile_name=preferred_profile or "unknown",
+                redaction_rules_version=rules_ver,
                 redacted_attribute_count=redact_count,
                 dropped_disallowed_attributes=dropped_disallowed,
             )
             return IngestBatchResult(fidelity=fidelity)
 
-        prof = select_mapping_profile(spans, self.profiles, preferred_profile=preferred_profile)
+        prof, profile_matched = select_mapping_profile_with_match(
+            spans, self.profiles, preferred_profile=preferred_profile
+        )
         by_trace: dict[str, list[dict[str, Any]]] = {}
         for sp in spans:
             by_trace.setdefault(sp["traceId"], []).append(sp)
+
+        # Split traces containing multiple explicit turn.index values into turn-linked bundles (R1.2)
+        groups: list[tuple[str, str | None, list[dict[str, Any]]]] = []
+        for source_tid, trace_spans in by_trace.items():
+            by_turn: dict[int, list[dict[str, Any]]] = {}
+            for sp in trace_spans:
+                t_idx = int(sp.get("attributes", {}).get("turn.index", 0) or 0)
+                by_turn.setdefault(t_idx, []).append(sp)
+            if len(by_turn) <= 1:
+                groups.append((source_tid, None, trace_spans))
+            else:
+                for t_idx in sorted(by_turn):
+                    groups.append((source_tid, f"turn:{t_idx}", by_turn[t_idx]))
 
         result = IngestBatchResult()
         unmapped_counts: dict[str, int] = {}
         req_present_total = 0
         req_expected_total = 0
         used_keys_global: set[str] = set()
+        matched_rules_global: set[str] = set()
         passing_full_kept = 0
         bytes_used = 0
 
-        for source_tid, trace_spans in by_trace.items():
+        for source_tid, turn_suffix, trace_spans in groups:
             bundle, unmapped, req_p, req_e, has_fail = self._map_trace_group(
                 source_tid,
                 trace_spans,
@@ -784,6 +1063,9 @@ class TraceIngestor:
                 tenant_id=tenant_id,
                 source_file_digest=source_file_digest,
                 used_keys_global=used_keys_global,
+                turn_suffix=turn_suffix,
+                profile_matched=profile_matched,
+                matched_artifact_rules_global=matched_rules_global,
             )
             req_present_total += req_p
             req_expected_total += req_e
@@ -805,7 +1087,8 @@ class TraceIngestor:
             )
             if not has_fail and keep_full and self.sampling.passing_sample_rate < 1.0:
                 bucket = int.from_bytes(
-                    hashlib.sha256(bundle.trace_id.encode("utf-8")).digest()[:2], "big"
+                    hashlib.sha256(f"{sampling_seed}:{bundle.trace_id}".encode()).digest()[:2],
+                    "big",
                 )
                 keep_full = (bucket / 65535.0) <= self.sampling.passing_sample_rate
 
@@ -834,17 +1117,25 @@ class TraceIngestor:
             if req_expected_total > 0
             else 0.0
         )
+        zero_match_rules = [
+            rule.target_key
+            for rule in prof.artifact_rules
+            if rule.target_key not in matched_rules_global
+        ]
         fidelity = IngestFidelityReport(
             source_system=prof.profile_name,
             profile_name=prof.profile_name,
             profile_version=prof.profile_version,
             semconv_version=prof.semconv_version,
-            total_traces=len(by_trace),
+            unprofiled=not profile_matched,
+            redaction_rules_version=rules_ver,
+            total_traces=len(groups),
             total_spans=len(spans),
             required_fields_present=req_present_total,
             required_fields_total=req_expected_total,
             fidelity_score=fidelity_score,
             unmapped_attribute_counts=unmapped_counts,
+            zero_match_extraction_rules=zero_match_rules,
             redacted_attribute_count=redact_count,
             dropped_disallowed_attributes=dropped_disallowed,
         )
@@ -860,9 +1151,41 @@ class TraceIngestor:
                 "sampled_metadata_only": result.sampled_metadata_only,
                 "fidelity_score": fidelity_score,
                 "source_file_digest": source_file_digest or "",
+                "redaction_rules_version": rules_ver,
             },
         )
         return result
+
+    def ingest_otlp(
+        self,
+        raw_payload: bytes | dict[str, Any],
+        *,
+        tenant_id: str,
+        content_type: str = "application/json",
+        preferred_profile: str | None = None,
+        source_file_digest: str | None = None,
+        max_payload_bytes: int | None = None,
+        fail_before_redact: bool = False,
+        sampling_seed: int = 0,
+    ) -> IngestBatchResult:
+        """Synchronous convenience wrapper around `ingest_otlp_payload`."""
+        import asyncio
+
+        coro = self.ingest_otlp_payload(
+            raw_payload,
+            tenant_id=tenant_id,
+            content_type=content_type,
+            preferred_profile=preferred_profile,
+            source_file_digest=source_file_digest,
+            max_payload_bytes=max_payload_bytes,
+            fail_before_redact=fail_before_redact,
+            sampling_seed=sampling_seed,
+        )
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        raise RuntimeError("Use `await ingest_otlp_payload(...)` inside an active event loop.")
 
     async def ingest_trace_file(
         self,
@@ -870,58 +1193,157 @@ class TraceIngestor:
         *,
         tenant_id: str,
         preferred_profile: str | None = None,
+        start_line: int = 0,
+        delete_source_after_import: bool = False,
+        imported_at_epoch: int | None = None,
     ) -> IngestBatchResult:
         """Import exported OTLP JSON, protobuf, or JSONL trace files (R1.10)."""
         path = Path(file_path)
         raw_bytes = path.read_bytes()
         file_digest = hashlib.sha256(raw_bytes).hexdigest()
+        now_ts = int(imported_at_epoch or 0)
 
-        if path.suffix.lower() in {".pb", ".bin"}:
-            return await self.ingest_otlp_payload(
-                raw_bytes,
-                tenant_id=tenant_id,
-                content_type="application/x-protobuf",
-                preferred_profile=preferred_profile,
-                source_file_digest=file_digest,
-            )
-
-        if path.suffix.lower() == ".jsonl":
-            spans: list[dict[str, Any]] = []
-            for line in raw_bytes.decode("utf-8").splitlines():
-                clean = line.strip()
-                if not clean:
-                    continue
-                obj = json.loads(clean)
-                if "resourceSpans" in obj:
-                    return await self.ingest_otlp_payload(
-                        obj,
-                        tenant_id=tenant_id,
-                        preferred_profile=preferred_profile,
-                        source_file_digest=file_digest,
+        try:
+            if path.suffix.lower() in {".pb", ".bin"}:
+                batch = await self.ingest_otlp_payload(
+                    raw_bytes,
+                    tenant_id=tenant_id,
+                    content_type="application/x-protobuf",
+                    preferred_profile=preferred_profile,
+                    source_file_digest=file_digest,
+                )
+            elif path.suffix.lower() == ".jsonl":
+                spans: list[dict[str, Any]] = []
+                invalid_lines: list[int] = []
+                all_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+                last_idx = start_line
+                for line_idx, line in enumerate(all_lines):
+                    if line_idx < start_line:
+                        continue
+                    last_idx = line_idx + 1
+                    clean = line.strip()
+                    if not clean:
+                        continue
+                    try:
+                        obj = json.loads(clean)
+                    except json.JSONDecodeError:
+                        invalid_lines.append(line_idx + 1)
+                        continue
+                    if not isinstance(obj, dict):
+                        invalid_lines.append(line_idx + 1)
+                        continue
+                    if "resourceSpans" in obj:
+                        batch = await self.ingest_otlp_payload(
+                            obj,
+                            tenant_id=tenant_id,
+                            preferred_profile=preferred_profile,
+                            source_file_digest=file_digest,
+                        )
+                        batch.invalid_line_numbers = invalid_lines
+                        batch.last_processed_line = last_idx
+                        break
+                    attrs_row = dict(obj.get("attributes") or obj)
+                    if "agent_id" in obj and "gen_ai.agent.name" not in attrs_row:
+                        attrs_row["gen_ai.agent.name"] = obj["agent_id"]
+                    if "input" in obj and "gen_ai.prompt" not in attrs_row:
+                        attrs_row["gen_ai.prompt"] = obj["input"]
+                    if "output" in obj and "gen_ai.completion" not in attrs_row:
+                        attrs_row["gen_ai.completion"] = obj["output"]
+                    spans.append(
+                        {
+                            "traceId": str(obj.get("trace_id") or obj.get("traceId") or uuid.uuid4().hex),
+                            "spanId": str(obj.get("span_id") or obj.get("spanId") or uuid.uuid4().hex[:16]),
+                            "name": str(obj.get("name", "agent_turn")),
+                            "attributes": attrs_row,
+                        }
                     )
-                spans.append(
+                else:
+                    if spans:
+                        wrapped = {
+                            "resourceSpans": [
+                                {
+                                    "scopeSpans": [
+                                        {
+                                            "scope": {"name": preferred_profile or "gen_ai"},
+                                            "spans": spans,
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                        batch = await self.ingest_otlp_payload(
+                            wrapped,
+                            tenant_id=tenant_id,
+                            preferred_profile=preferred_profile,
+                            source_file_digest=file_digest,
+                        )
+                    else:
+                        batch = IngestBatchResult(
+                            fidelity=IngestFidelityReport(
+                                source_system=preferred_profile or "jsonl",
+                                profile_name=preferred_profile or "jsonl",
+                            )
+                        )
+                    batch.invalid_line_numbers = invalid_lines
+                    batch.last_processed_line = last_idx
+            else:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                batch = await self.ingest_otlp_payload(
+                    parsed,
+                    tenant_id=tenant_id,
+                    preferred_profile=preferred_profile,
+                    source_file_digest=file_digest,
+                )
+
+            if batch.bundles:
+                self._imported_retention_records.append(
                     {
-                        "traceId": str(obj.get("trace_id") or obj.get("traceId") or uuid.uuid4().hex),
-                        "spanId": str(obj.get("span_id") or obj.get("spanId") or uuid.uuid4().hex[:16]),
-                        "name": str(obj.get("name", "agent_turn")),
-                        "attributes": dict(obj.get("attributes") or obj),
+                        "tenant_id": tenant_id,
+                        "file_digest": file_digest,
+                        "trace_ids": [b.trace_id for b in batch.bundles],
+                        "imported_at_epoch": now_ts,
                     }
                 )
-            wrapped = {"resourceSpans": [{"scopeSpans": [{"scope": {"name": preferred_profile or "gen_ai"}, "spans": spans}]}]}
-            return await self.ingest_otlp_payload(
-                wrapped,
-                tenant_id=tenant_id,
-                preferred_profile=preferred_profile,
-                source_file_digest=file_digest,
-            )
+            return batch
+        finally:
+            if delete_source_after_import and path.exists():
+                path.unlink()
 
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-        return await self.ingest_otlp_payload(
-            parsed,
-            tenant_id=tenant_id,
-            preferred_profile=preferred_profile,
-            source_file_digest=file_digest,
-        )
+    async def purge_expired_imports(
+        self,
+        *,
+        tenant_id: str,
+        retention_days: int,
+        now_epoch: int,
+    ) -> dict[str, Any]:
+        """Delete imported trace records & file metadata past retention expiry with audit event (R1.10)."""
+        cutoff = now_epoch - retention_days * 86400
+        kept: list[dict[str, Any]] = []
+        purged_digests: list[str] = []
+        purged_trace_ids: list[str] = []
+        for rec in self._imported_retention_records:
+            if rec["tenant_id"] == tenant_id and int(rec["imported_at_epoch"]) <= cutoff:
+                purged_digests.append(rec["file_digest"])
+                purged_trace_ids.extend(rec["trace_ids"])
+                if hasattr(self.trace_store, "delete_traces"):
+                    self.trace_store.delete_traces(rec["trace_ids"])
+            else:
+                kept.append(rec)
+        self._imported_retention_records = kept
+        if purged_digests:
+            await self.trace_store.alog_audit_event(
+                "imported_traces_retention_purged",
+                {
+                    "tenant_id": tenant_id,
+                    "purged_file_digests": purged_digests,
+                    "purged_trace_count": len(purged_trace_ids),
+                    "retention_days": retention_days,
+                },
+            )
+        return {
+            "purged_file_digests": purged_digests,
+            "purged_trace_count": len(purged_trace_ids),
+        }
 
     def get_fidelity_reports(self, *, tenant_id: str | None = None) -> list[IngestFidelityReport]:
         out: list[IngestFidelityReport] = []
@@ -1063,10 +1485,16 @@ def map_public_otel_trace_record(raw_record: dict[str, Any]) -> dict[str, Any]:
 
 __all__ = [
     "DEFAULT_PROFILES_DIR",
+    "PINNED_GENAI_ATTRIBUTE_KEYS",
+    "PINNED_OPENINFERENCE_ATTRIBUTE_KEYS",
+    "SUPPORTED_SEMCONV_VERSIONS",
     "ArtifactLiftRule",
     "IngestBatchResult",
     "MappingProfile",
+    "PullConnector",
+    "PullConnectorConfig",
     "SamplingBudgetConfig",
+    "TraceIngestValidationError",
     "TraceIngestor",
     "assess_agent_capability",
     "decode_otlp_protobuf",
@@ -1074,6 +1502,7 @@ __all__ = [
     "load_mapping_profiles",
     "map_public_otel_trace_record",
     "select_mapping_profile",
+    "select_mapping_profile_with_match",
     "trace_to_benchmark_candidate",
     "utc_now_iso",
 ]

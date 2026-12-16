@@ -82,13 +82,57 @@ class AttributionQualityReport(BaseModel):
     blocked_classes_for_automation: list[str] = Field(default_factory=list)
 
 
+class AttributionValidationError(ValueError):
+    """Raised when attribution evidence pointers, tenant scoping, or LLM output fail validation."""
+
+
 def _rank_dedup(candidates: list[AttributionCandidate]) -> list[AttributionCandidate]:
     best: dict[AttributionCause, AttributionCandidate] = {}
     for c in candidates:
         prev = best.get(c.cause)
         if prev is None or c.confidence > prev.confidence:
             best[c.cause] = c
-    return sorted(best.values(), key=lambda item: item.confidence, reverse=True)
+    taxonomy_order = {c: idx for idx, c in enumerate(TAXONOMY_V1)}
+    return sorted(
+        best.values(),
+        key=lambda item: (-round(item.confidence, 6), taxonomy_order.get(item.cause, 99), item.method),
+    )
+
+
+def validate_evidence_pointers(
+    record: AttributionRecord,
+    *,
+    bundle: ExecutionBundle,
+    eval_record: EvaluationRecord | None = None,
+) -> None:
+    """Verify every attribution evidence pointer resolves to a same-tenant existing object (R2.1)."""
+    if record.tenant_id != bundle.tenant_id:
+        raise AttributionValidationError(
+            f"Tenant mismatch on attribution '{record.attribution_id}': "
+            f"{record.tenant_id} != {bundle.tenant_id}."
+        )
+    valid_refs: set[str] = {"eval_explanation", "output:default_agent_failure"}
+    for sid in bundle.metadata.get("span_ids", []):
+        valid_refs.add(str(sid))
+        valid_refs.add(f"span:{sid}")
+    for tc in bundle.tool_calls:
+        valid_refs.add(f"tool:{tc.tool_name}")
+    for ak in bundle.domain_artifacts:
+        valid_refs.add(f"artifact:{ak}")
+    if eval_record is not None:
+        if eval_record.tenant_id != bundle.tenant_id:
+            raise AttributionValidationError("Cross-tenant EvaluationRecord pointer rejected.")
+        for r in eval_record.results:
+            valid_refs.add(f"verifier:{r.verifier_id}")
+
+    for cand in record.candidates:
+        for ptr in cand.evidence_pointers:
+            if ptr.startswith(("human_override:", "counterfactual:", "unverified_judge:", "calibration_disagreement:")):
+                continue
+            if ptr not in valid_refs:
+                raise AttributionValidationError(
+                    f"Dangling or cross-tenant attribution evidence pointer '{ptr}'."
+                )
 
 
 class FaultAttributionEngine:
@@ -260,16 +304,21 @@ class FaultAttributionEngine:
         ]
         | None,
         gold_overrides: dict[str, Any] | None,
-    ) -> list[AttributionCandidate]:
-        """Layer 2: replay with gold context/stubbed tool; if passing, attribute RETRIEVAL/TOOL."""
+        remaining_replay_budget: int = 3,
+        max_replay_cost_usd: float = 1.0,
+        spent_cost_usd: float = 0.0,
+    ) -> tuple[list[AttributionCandidate], bool]:
+        """Layer 2: replay with gold context/stubbed tool under budget; sets budget_exceeded flag."""
         if counterfactual_runner is None or not gold_overrides:
-            return []
+            return [], False
+        if remaining_replay_budget <= 0 or spent_cost_usd >= max_replay_cost_usd:
+            return [], True
         try:
             fixed = await counterfactual_runner(bundle, gold_overrides)
         except Exception:  # noqa: BLE001
-            return []
+            return [], False
         if not fixed:
-            return []
+            return [], False
         target_cause: AttributionCause = (
             "TOOL" if "stubbed_tool_output" in gold_overrides else "RETRIEVAL"
         )
@@ -284,7 +333,7 @@ class FaultAttributionEngine:
                     f"into pass -> attributed to {target_cause}."
                 ),
             )
-        ]
+        ], False
 
     async def _layer3_llm_classifier(
         self,
@@ -330,10 +379,26 @@ class FaultAttributionEngine:
             json_mode=True,
         )
         parsed = json.loads(resp.text)
-        raw_cause = str(parsed.get("cause", "UNKNOWN")).upper()
-        cause: AttributionCause = raw_cause if raw_cause in TAXONOMY_V1 else "UNKNOWN"  # type: ignore[assignment]
+        raw_cause = str(parsed.get("cause", "")).upper()
+        if raw_cause not in TAXONOMY_V1:
+            raise AttributionValidationError(
+                f"LLM attribution returned out-of-taxonomy cause '{raw_cause}'."
+            )
+        cause: AttributionCause = raw_cause  # type: ignore[assignment]
         conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.6))))
         ptrs = [str(p) for p in parsed.get("evidence_pointers", [])]
+        allowed_ptrs = (
+            {str(x) for x in bundle.metadata.get("span_ids", [])}
+            | {f"span:{x}" for x in bundle.metadata.get("span_ids", [])}
+            | {f"tool:{tc.tool_name}" for tc in bundle.tool_calls}
+            | {f"verifier:{r.verifier_id}" for r in (eval_record.results if eval_record else [])}
+            | {f"artifact:{k}" for k in bundle.domain_artifacts}
+        )
+        for ptr in ptrs:
+            if ptr not in allowed_ptrs:
+                raise AttributionValidationError(
+                    f"LLM attribution cited hallucinated/missing evidence pointer '{ptr}'."
+                )
         return [
             AttributionCandidate(
                 cause=cause,
@@ -352,23 +417,32 @@ class FaultAttributionEngine:
         agent_bundle: AgentBundle | None = None,
         unverified_verifier_ids: set[str] | None = None,
         judge_disagreement_rate: float = 0.0,
+        disagreement_history: list[str] | None = None,
         blocked_automation_classes: set[str] | None = None,
         counterfactual_runner: Callable[[ExecutionBundle, dict[str, Any]], Awaitable[bool]] | None = None,
         gold_overrides: dict[str, Any] | None = None,
+        replay_budget: int = 3,
+        max_replay_cost_usd: float = 1.0,
+        spent_replay_cost_usd: float = 0.0,
         persist: bool = True,
     ) -> AttributionRecord:
         """Run layered WS2 attribution with calibration & precision gating (R2.1–R2.6)."""
         all_candidates = self._layer1_deterministic(bundle, eval_record)
+        budget_exceeded = False
 
         # Counterfactual overrides heuristic/LLM retrieval classification when conclusive
-        cf_candidates = await self._layer2_counterfactual(
-            bundle,
-            agent_bundle,
-            counterfactual_runner=counterfactual_runner,
-            gold_overrides=gold_overrides,
-        )
-        if cf_candidates:
-            all_candidates = _rank_dedup([*cf_candidates, *all_candidates])
+        if not all_candidates or counterfactual_runner is not None:
+            cf_candidates, budget_exceeded = await self._layer2_counterfactual(
+                bundle,
+                agent_bundle,
+                counterfactual_runner=counterfactual_runner,
+                gold_overrides=gold_overrides,
+                remaining_replay_budget=replay_budget,
+                max_replay_cost_usd=max_replay_cost_usd,
+                spent_cost_usd=spent_replay_cost_usd,
+            )
+            if cf_candidates:
+                all_candidates = _rank_dedup([*cf_candidates, *all_candidates])
 
         if not all_candidates and agent_bundle is not None:
             llm_cands = await self._layer3_llm_classifier(bundle, eval_record, agent_bundle)
@@ -376,6 +450,7 @@ class FaultAttributionEngine:
 
         # Calibration reliability check (R2.3)
         discount_applied = False
+        cited_history: list[str] = list(disagreement_history or [])
         failed_vids = {
             r.verifier_id
             for r in (eval_record.results if eval_record else [])
@@ -383,7 +458,7 @@ class FaultAttributionEngine:
         }
         has_unverified_judge = bool(
             (unverified_verifier_ids or set()) & failed_vids
-        ) or judge_disagreement_rate > 0.25
+        ) or judge_disagreement_rate > 0.25 or bool(cited_history)
 
         if has_unverified_judge:
             discount_applied = True
@@ -400,13 +475,23 @@ class FaultAttributionEngine:
                     )
                 else:
                     adjusted.append(c)
+            if not cited_history and judge_disagreement_rate > 0.25:
+                for vid in sorted(failed_vids) or ["judge"]:
+                    cited_history.append(f"calibration_disagreement:{vid}:rate={judge_disagreement_rate:.2f}")
+            judge_ptrs = [f"unverified_judge:{','.join(sorted(failed_vids)) or 'disagreement'}"] + [
+                f"calibration_disagreement:{h}" if not h.startswith("calibration_disagreement:") else h
+                for h in cited_history
+            ]
             adjusted.append(
                 AttributionCandidate(
                     cause="JUDGE",
                     confidence=0.72,
-                    evidence_pointers=[f"unverified_judge:{','.join(sorted(failed_vids)) or 'disagreement'}"],
+                    evidence_pointers=judge_ptrs,
                     method="deterministic",
-                    rationale="Target verifier is unverified or shows high human disagreement; review JUDGE first.",
+                    rationale=(
+                        "Target verifier is unverified or shows historical human disagreement "
+                        f"({', '.join(cited_history) or 'unverified'}); review JUDGE first."
+                    ),
                 )
             )
             all_candidates = _rank_dedup(adjusted)
@@ -441,6 +526,8 @@ class FaultAttributionEngine:
             excluded_from_reward=excluded,
             human_triage_required=class_blocked or primary.cause == "UNKNOWN" or discount_applied,
             judge_unverified_discount_applied=discount_applied,
+            budget_exceeded=budget_exceeded,
+            disagreement_history_cited=cited_history,
         )
         if persist and self.attribution_store is not None:
             self.attribution_store.save(rec)
@@ -684,14 +771,39 @@ class AttributionStore:
         return [AttributionRecord.model_validate_json(r["payload_json"]) for r in rows]
 
 
+def format_attribution_summary_markdown(records: list[AttributionRecord]) -> str:
+    """Format attribution breakdown (counts, excluded causes, confidence distribution) for audit_report.md (R2.7)."""
+    if not records:
+        return "## Fault Attribution Summary (WS2)\n- No attributed failures.\n"
+    by_cause: dict[str, int] = {}
+    excluded_causes: dict[str, int] = {}
+    confs = sorted(r.confidence for r in records)
+    for r in records:
+        by_cause[r.primary_cause] = by_cause.get(r.primary_cause, 0) + 1
+        if r.excluded_from_fixer:
+            excluded_causes[r.primary_cause] = excluded_causes.get(r.primary_cause, 0) + 1
+    mid = confs[len(confs) // 2]
+    lines = [
+        "## Fault Attribution Summary (WS2)",
+        f"- Total attributed failures: {len(records)}",
+        f"- Primary cause counts: {json.dumps(by_cause, sort_keys=True)}",
+        f"- Excluded non-agent/blocked failures: {json.dumps(excluded_causes, sort_keys=True)}",
+        f"- Confidence distribution: min={confs[0]:.2f}, median={mid:.2f}, max={confs[-1]:.2f}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "ROUTING_TARGET_BY_CAUSE",
     "TAXONOMY_V1",
     "AttributionQualityReport",
     "AttributionStore",
+    "AttributionValidationError",
     "ClassPrecisionRecall",
     "FaultAttributionEngine",
     "evaluate_attribution_quality",
     "filter_attributions_for_fixer_and_stats",
+    "format_attribution_summary_markdown",
     "make_adapter_counterfactual_runner",
+    "validate_evidence_pointers",
 ]

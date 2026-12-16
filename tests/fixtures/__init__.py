@@ -9,6 +9,21 @@ from tests.fixtures.gateways import (
     FaultInjectingGateway,
     ScriptedGateway,
 )
+from tests.fixtures.phase5 import (
+    FakeCodeHost,
+    FakeCollector,
+    FakeEmbedder,
+    FakeKMS,
+    FakeTracingBackend,
+    GitHubFake,
+    GoldenTraceCorpus,
+    LabelledFailureSet,
+    PlanOnlyAdapter,
+    RecordedTranscripts,
+    RoutingPolicyConformanceKit,
+    SequentialMonitorSim,
+    TwoTenantHarness,
+)
 from tests.fixtures.stateful_crm import StatefulMockCRM
 
 __all__ = [
@@ -16,10 +31,23 @@ __all__ = [
     "CassetteGateway",
     "CassetteMissError",
     "FakeClock",
+    "FakeCodeHost",
+    "FakeCollector",
+    "FakeEmbedder",
     "FakeIdP",
+    "FakeKMS",
+    "FakeTracingBackend",
     "FaultInjectingGateway",
+    "GitHubFake",
+    "GoldenTraceCorpus",
+    "LabelledFailureSet",
+    "PlanOnlyAdapter",
+    "RecordedTranscripts",
+    "RoutingPolicyConformanceKit",
     "SanitizedStoreFixture",
     "ScriptedGateway",
     "SeededRng",
+    "SequentialMonitorSim",
     "StatefulMockCRM",
+    "TwoTenantHarness",
 ]

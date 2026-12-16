@@ -42,7 +42,11 @@ from eval_framework.calibration import (
     serialize_for_blind_review,
 )
 from eval_framework.diff_service import build_candidate_diff_report, list_candidates
-from eval_framework.ingest import TraceIngestor, assess_agent_capability
+from eval_framework.ingest import (
+    TraceIngestor,
+    TraceIngestValidationError,
+    assess_agent_capability,
+)
 from eval_framework.job_queue import DurableJobQueue, build_job_queue_from_env
 from eval_framework.llm_gateway import LLMGateway
 from eval_framework.online_gate import OnlineGateMiddleware
@@ -266,8 +270,10 @@ def create_app(
     registry = agent_registry or AgentRegistry()
     key_mgr = api_key_manager or TenantAPIKeyManager()
     ingestor = trace_ingestor or TraceIngestor(trace_store=store)
-    attr_store = AttributionStore(
-        getattr(store, "store_dir", None) or Path(".eval_store")
+    attr_store = (
+        attribution_engine.attribution_store
+        if attribution_engine is not None and attribution_engine.attribution_store is not None
+        else AttributionStore(getattr(store, "store_dir", None) or Path(".eval_store"))
     )
     attr_engine = attribution_engine or FaultAttributionEngine(
         llm_gateway=gateway,
@@ -1234,6 +1240,11 @@ def create_app(
                 content_type=ctype,
                 preferred_profile=profile,
             )
+        except TraceIngestValidationError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error_code": exc.error_code, "message": str(exc)},
+            ) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid OTLP trace payload: {exc}") from exc
         return {

@@ -1057,6 +1057,8 @@ class AttributionRecord(BaseModel):
     excluded_from_reward: bool = False
     human_triage_required: bool = False
     judge_unverified_discount_applied: bool = False
+    budget_exceeded: bool = False
+    disagreement_history_cited: list[str] = Field(default_factory=list)
     actor_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
@@ -1068,12 +1070,15 @@ class IngestFidelityReport(BaseModel):
     profile_name: str
     profile_version: str = "1.0"
     semconv_version: str = "1.29.0"
+    unprofiled: bool = False
+    redaction_rules_version: str = "2026.12.1"
     total_traces: int = 0
     total_spans: int = 0
     required_fields_present: int = 0
     required_fields_total: int = 0
     fidelity_score: float = Field(default=0.0, ge=0.0, le=1.0)
     unmapped_attribute_counts: dict[str, int] = Field(default_factory=dict)
+    zero_match_extraction_rules: list[str] = Field(default_factory=list)
     redacted_attribute_count: int = 0
     dropped_disallowed_attributes: int = 0
 

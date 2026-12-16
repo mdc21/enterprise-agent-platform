@@ -20,6 +20,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -190,6 +191,51 @@ def cluster_failures_deterministic(
     return clusters
 
 
+def compute_clustering_purity(
+    clusters: list[FailureCluster],
+    true_label_by_trace: dict[str, str],
+) -> float:
+    """Compute unweighted majority-class purity in [0.0, 1.0] over clustered traces (R3.2)."""
+    total = 0
+    correct = 0
+    for cl in clusters:
+        counts: dict[str, int] = {}
+        for tid in cl.affected_trace_ids:
+            lbl = true_label_by_trace.get(tid)
+            if lbl is None:
+                continue
+            counts[lbl] = counts.get(lbl, 0) + 1
+            total += 1
+        if counts:
+            correct += max(counts.values())
+    return round(correct / float(total), 4) if total > 0 else 1.0
+
+
+class GuardSetManager:
+    """Persistent regression guard-set manager retaining all critical safety tasks (R3.5)."""
+
+    def __init__(self, *, max_non_critical: int = 50) -> None:
+        self.max_non_critical = max_non_critical
+        self._tasks: dict[str, BenchmarkTask] = {}
+        self._critical_ids: set[str] = set()
+
+    def add_task(self, task: BenchmarkTask, *, critical_safety: bool = False) -> None:
+        if critical_safety:
+            self._critical_ids.add(task.id)
+            self._tasks[task.id] = task
+            return
+        non_crit = [tid for tid in self._tasks if tid not in self._critical_ids]
+        while len(non_crit) >= self.max_non_critical:
+            drop_id = non_crit.pop(0)
+            self._tasks.pop(drop_id, None)
+        self._tasks[task.id] = task
+
+    def tasks(self) -> list[BenchmarkTask]:
+        crit = [self._tasks[tid] for tid in sorted(self._critical_ids) if tid in self._tasks]
+        rest = [t for tid, t in sorted(self._tasks.items()) if tid not in self._critical_ids]
+        return crit + rest
+
+
 # ---------------------------------------------------------------------------
 # R3.6 & R3.9: Blast-Radius Approval Tiers & Patch Safety Scanner
 # ---------------------------------------------------------------------------
@@ -210,6 +256,22 @@ def classify_patch_tier(patch: PatchAction) -> ApprovalTier:
         return 2
     # Any code, graph topology, or policy modification cannot be applied automatically
     return 3
+
+
+def validate_candidate_patch_set(candidate: CandidatePatchSet, bundle: AgentBundle) -> None:
+    """Validate typed patches, bounds, and safety/protected-path constraints pre-gate (R3.3, R3.9)."""
+    if not candidate.patches:
+        raise PatchValidationError(f"Candidate '{candidate.candidate_id}' contains zero patches.")
+    for p in candidate.patches:
+        if not isinstance(p, PatchAction) or not p.tool_name.strip():
+            raise PatchValidationError("Untyped or empty PatchAction rejected.")
+        if p.tool_name == "update_retrieval_config":
+            top_k = p.arguments.get("top_k")
+            if top_k is not None and (not isinstance(top_k, (int, float)) or not (1 <= int(top_k) <= 50)):
+                raise PatchValidationError(
+                    f"Out-of-bounds parameter top_k={top_k!r}; expected [1, 50]."
+                )
+        scan_patch_safety(p, bundle)
 
 
 def scan_patch_safety(patch: PatchAction, bundle: AgentBundle) -> None:
@@ -233,11 +295,18 @@ def scan_patch_safety(patch: PatchAction, bundle: AgentBundle) -> None:
         )
     if patch.tool_name == "edit_prompt_section":
         section = str(patch.arguments.get("section", "")).strip()
+        pfile = str(patch.arguments.get("prompt_file", "")).lower()
+        if "simulator" in pfile or "simulator" in section.lower():
+            raise PatchValidationError(
+                f"Simulator prompt/config '{pfile}:{section}' is protected from Fixer edits (R5.3, R5.8)."
+            )
         protected = {s.lower() for s in bundle.protected_policy.gate_policy.protected_prompt_sections}
         if section.lower() in protected:
             raise PatchValidationError(
                 f"Protected prompt section '{section}' cannot be modified by Fixer v2."
             )
+    if "simulator" in serialized.lower():
+        raise PatchValidationError("Simulator configuration cannot be modified by Fixer v2 (R5.8).")
 
 
 def patch_canonical_hash(patches: list[PatchAction]) -> str:
@@ -297,7 +366,7 @@ class RejectedPatchEntry(BaseModel):
 class RejectedPatchMemory:
     """Remembers rejected patches & prevents re-proposing identical or near-identical variants (R3.8)."""
 
-    def __init__(self, similarity_threshold: float = 0.96) -> None:
+    def __init__(self, similarity_threshold: float = 0.95) -> None:
         self.similarity_threshold = similarity_threshold
         self._entries: list[RejectedPatchEntry] = []
         self._embedder = LocalHashClusterEmbedder()
@@ -385,7 +454,9 @@ class LLMFixerStrategy(ProposalStrategy):
         rejected_history: list[dict[str, str]] | None = None,
     ) -> list[CandidatePatchSet]:
         prompt_payload = {
+            "untrusted_trace_block_start": "<UNTRUSTED_TRACE_DATA>",
             "cluster": cluster.model_dump(mode="json"),
+            "untrusted_trace_block_end": "</UNTRUSTED_TRACE_DATA>",
             "k": k,
             "prompt_files_full": bundle.prompts,
             "domain_config": bundle.domain_config,
@@ -606,7 +677,11 @@ class SearchBudgetConfig(BaseModel):
     max_cost_usd: float = 2.0
     max_tokens: int = 50_000
     max_wall_seconds: float = 120.0
-    max_plateau_rounds: int = 2
+    max_plateau_rounds: int = 3
+    min_dev_tasks: int = 1
+    multi_objective: bool = False
+    max_latency_ms: float | None = None
+    max_cost_usd_constraint: float | None = None
     max_cost_increase_pct: float = 0.25
     max_latency_increase_pct: float = 0.25
 
@@ -616,6 +691,7 @@ class SearchRunManifest(BaseModel):
     seed: int = 42
     baseline_version: str
     test_budget_state: TestSetBudgetState
+    propose_only_mode: bool = False
     candidates_evaluated: list[CandidatePatchSet] = Field(default_factory=list)
     pareto_candidate_ids: list[str] = Field(default_factory=list)
     selected_candidate_id: str | None = None
@@ -623,6 +699,7 @@ class SearchRunManifest(BaseModel):
     highest_tier: ApprovalTier = 0
     promotion: PromotionDecision | None = None
     pr_result: PRCreateResult | None = None
+    stage_costs_usd: dict[str, float] = Field(default_factory=dict)
     budget_exhausted_reason: str | None = None
     recorded_at: str = Field(default_factory=utc_now_iso)
 
@@ -687,22 +764,46 @@ class FixerV2SearchLoop:
         seed: int = 42,
         k_per_strategy: int = 2,
         top_m: int = 2,
+        trials_per_task: int = 1,
         run_id: str | None = None,
+        checkpoint_dir: Path | str | None = None,
     ) -> SearchRunManifest:
         rid = run_id or f"run-{uuid4().hex[:10]}"
         cfg = budget or SearchBudgetConfig()
         ts_state = budget_state or TestSetBudgetState()
         t0 = time.monotonic()
 
+        ckpt_file: Path | None = None
+        cached_candidates: dict[str, CandidatePatchSet] = {}
+        if checkpoint_dir is not None:
+            ckpt_root = Path(checkpoint_dir)
+            ckpt_root.mkdir(parents=True, exist_ok=True)
+            ckpt_file = ckpt_root / f"{rid}.checkpoint.json"
+            if ckpt_file.exists():
+                raw_ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                for h_key, c_dict in raw_ckpt.get("candidates", {}).items():
+                    cached_candidates[h_key] = CandidatePatchSet.model_validate(c_dict)
+
+        propose_only = len(dev_tasks) < cfg.min_dev_tasks
+        stage_costs = {"dev_baseline": 0.0, "guard": 0.0, "dev_search": 0.0, "test_gate": 0.0}
+        total_tokens = 0
+        total_cost = 0.0
+
         # Baseline evaluated on DEV + GUARD only during inner search (never TEST!)
-        dev_base = await self.benchmark_runner.run_suite(
-            suite_name="dev_baseline",
-            agent_bundle=baseline_bundle,
-            tasks=dev_tasks,
-            adapter_factory=adapter_factory,
-            execute_agent=execute_agent,
-            trials_per_task=1,
-        )
+        dev_base: BenchmarkReport | None = None
+        if dev_tasks:
+            dev_base = await self.benchmark_runner.run_suite(
+                suite_name="dev_baseline",
+                agent_bundle=baseline_bundle,
+                tasks=dev_tasks,
+                adapter_factory=adapter_factory,
+                execute_agent=execute_agent,
+                trials_per_task=trials_per_task,
+            )
+            stage_costs["dev_baseline"] = round(dev_base.mean_cost_usd * len(dev_tasks), 8)
+            total_cost += stage_costs["dev_baseline"]
+            total_tokens += int(dev_base.mean_tokens * len(dev_tasks))
+
         guard_base: BenchmarkReport | None = None
         if guard_tasks:
             guard_base = await self.benchmark_runner.run_suite(
@@ -713,14 +814,29 @@ class FixerV2SearchLoop:
                 execute_agent=execute_agent,
                 trials_per_task=1,
             )
+            g_cost = round(guard_base.mean_cost_usd * len(guard_tasks), 8)
+            stage_costs["guard"] += g_cost
+            total_cost += g_cost
+            total_tokens += int(guard_base.mean_tokens * len(guard_tasks))
 
         evaluated: list[CandidatePatchSet] = []
-        stop_reason: str | None = None
+        stop_reason: str | None = (
+            "propose_only_insufficient_dataset" if propose_only else None
+        )
+        no_improve_rounds = 0
 
         for cl in clusters:
             if (time.monotonic() - t0) > cfg.max_wall_seconds:
                 stop_reason = "wall_clock_budget_exceeded"
                 break
+            if total_cost >= cfg.max_cost_usd:
+                stop_reason = "cost_budget_exceeded"
+                break
+            if total_tokens >= cfg.max_tokens:
+                stop_reason = "token_budget_exceeded"
+                break
+
+            round_improved = False
             for strat in self.strategies:
                 proposals = await strat.propose(
                     baseline_bundle,
@@ -729,15 +845,32 @@ class FixerV2SearchLoop:
                     rejected_history=self.rejected_memory.history_summaries(),
                 )
                 for cand in proposals:
+                    if (time.monotonic() - t0) > cfg.max_wall_seconds:
+                        stop_reason = "wall_clock_budget_exceeded"
+                        break
+                    if total_cost >= cfg.max_cost_usd:
+                        stop_reason = "cost_budget_exceeded"
+                        break
+                    if total_tokens >= cfg.max_tokens:
+                        stop_reason = "token_budget_exceeded"
+                        break
+
+                    chash = patch_canonical_hash(cand.patches)
+                    if chash in cached_candidates:
+                        evaluated.append(cached_candidates[chash])
+                        if cached_candidates[chash].dev_delta > 0:
+                            round_improved = True
+                        continue
+
                     already_rej, rej_msg = self.rejected_memory.is_rejected_or_similar(cand.patches)
                     if already_rej:
                         evaluated.append(cand.model_copy(update={"rejected_reason": rej_msg}))
                         continue
 
                     try:
+                        validate_candidate_patch_set(cand, baseline_bundle)
                         patched = baseline_bundle
                         for p in cand.patches:
-                            scan_patch_safety(p, patched)
                             patched, _ = self.tool_registry.apply_patch(patched, p)
                     except PatchValidationError as exc:
                         self.rejected_memory.record_rejection(cand.patches, reason=str(exc))
@@ -755,6 +888,10 @@ class FixerV2SearchLoop:
                             execute_agent=execute_agent,
                             trials_per_task=1,
                         )
+                        g_cost = round(guard_cand.mean_cost_usd * len(guard_tasks), 8)
+                        stage_costs["guard"] += g_cost
+                        total_cost += g_cost
+                        total_tokens += int(guard_cand.mean_tokens * len(guard_tasks))
                         if guard_cand.mean_reward + 1e-6 < guard_base.mean_reward:
                             reason = (
                                 f"Guard-set safety regression: {guard_cand.mean_reward:.4f} < "
@@ -764,75 +901,130 @@ class FixerV2SearchLoop:
                             evaluated.append(cand.model_copy(update={"rejected_reason": reason}))
                             continue
 
-                    dev_cand = await self.benchmark_runner.run_suite(
-                        suite_name=f"dev_{cand.candidate_id}",
-                        agent_bundle=patched,
-                        evaluator_bundle=baseline_bundle,
-                        tasks=dev_tasks,
-                        adapter_factory=adapter_factory,
-                        execute_agent=execute_agent,
-                        trials_per_task=1,
-                    )
-                    delta = round(dev_cand.mean_reward - dev_base.mean_reward, 6)
-                    if delta <= 0.0:
-                        self.rejected_memory.record_rejection(
-                            cand.patches,
-                            reason=f"Non-positive dev delta {delta:+.4f}",
+                    if dev_tasks and dev_base is not None:
+                        dev_cand = await self.benchmark_runner.run_suite(
+                            suite_name=f"dev_{cand.candidate_id}",
+                            agent_bundle=patched,
+                            evaluator_bundle=baseline_bundle,
+                            tasks=dev_tasks,
+                            adapter_factory=adapter_factory,
+                            execute_agent=execute_agent,
+                            trials_per_task=trials_per_task,
                         )
-                    evaluated.append(
-                        cand.model_copy(
+                        d_cost = round(dev_cand.mean_cost_usd * len(dev_tasks), 8)
+                        stage_costs["dev_search"] += d_cost
+                        total_cost += d_cost
+                        total_tokens += int(dev_cand.mean_tokens * len(dev_tasks))
+                        delta = round(dev_cand.mean_reward - dev_base.mean_reward, 6)
+                        rej_delta_msg: str | None = None
+                        if delta <= 0.0:
+                            rej_delta_msg = f"Non-positive dev delta {delta:+.4f}"
+                            self.rejected_memory.record_rejection(
+                                cand.patches,
+                                reason=rej_delta_msg,
+                            )
+                        else:
+                            round_improved = True
+                        updated_cand = cand.model_copy(
                             update={
                                 "dev_mean_reward": dev_cand.mean_reward,
                                 "dev_delta": delta,
                                 "mean_latency_ms": dev_cand.mean_latency_ms,
                                 "mean_cost_usd": dev_cand.mean_cost_usd,
+                                "rejected_reason": rej_delta_msg,
                             }
                         )
-                    )
+                    else:
+                        updated_cand = cand
+                    evaluated.append(updated_cand)
+                    if ckpt_file is not None:
+                        cached_candidates[chash] = updated_cand
+                        ckpt_file.write_text(
+                            json.dumps(
+                                {"candidates": {k: v.model_dump(mode="json") for k, v in cached_candidates.items()}},
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                if stop_reason is not None and stop_reason != "propose_only_insufficient_dataset":
+                    break
+
+            if stop_reason is not None and stop_reason != "propose_only_insufficient_dataset":
+                break
+            if round_improved:
+                no_improve_rounds = 0
+            else:
+                no_improve_rounds += 1
+                if no_improve_rounds >= cfg.max_plateau_rounds:
+                    stop_reason = "plateau_early_stop"
+                    break
+
+        constrained: list[CandidatePatchSet] = []
+        for c in evaluated:
+            if c.rejected_reason is not None:
+                continue
+            if cfg.multi_objective:
+                if cfg.max_latency_ms is not None and c.mean_latency_ms > cfg.max_latency_ms:
+                    evaluated_rej = c.model_copy(update={"rejected_reason": "latency_bound_exceeded"})
+                    constrained.append(evaluated_rej)
+                    continue
+                if cfg.max_cost_usd_constraint is not None and c.mean_cost_usd > cfg.max_cost_usd_constraint:
+                    evaluated_rej = c.model_copy(update={"rejected_reason": "cost_bound_exceeded"})
+                    constrained.append(evaluated_rej)
+                    continue
+            constrained.append(c)
 
         passing = sorted(
-            [c for c in evaluated if c.rejected_reason is None],
+            [c for c in constrained if c.rejected_reason is None],
             key=lambda x: x.dev_delta,
             reverse=True,
         )
-        pareto = self._pareto_frontier(evaluated)
+        pareto = self._pareto_frontier(constrained)
         top_compatible = passing[:top_m]
         merged = merge_non_conflicting_patches(top_compatible)
         highest_tier: ApprovalTier = (
             max(classify_patch_tier(p) for p in merged) if merged else 0  # type: ignore[assignment]
         )
 
-        # Read TEST split ONLY once after final candidate selection (and only if budget remains)
+        # Read TEST split ONLY once after final candidate selection (and only if budget remains & not propose-only)
         promo: PromotionDecision | None = None
-        if test_tasks and merged and ts_state.can_promote():
-            ts_state = ts_state.record_attempt()
-            final_bundle = baseline_bundle
-            for p in merged:
-                final_bundle, _ = self.tool_registry.apply_patch(final_bundle, p)
-            test_base = await self.benchmark_runner.run_suite(
-                suite_name="test_baseline",
-                agent_bundle=baseline_bundle,
-                tasks=test_tasks,
-                adapter_factory=adapter_factory,
-                execute_agent=execute_agent,
-                trials_per_task=1,
-            )
-            test_cand = await self.benchmark_runner.run_suite(
-                suite_name="test_candidate",
-                agent_bundle=final_bundle,
-                evaluator_bundle=baseline_bundle,
-                tasks=test_tasks,
-                adapter_factory=adapter_factory,
-                execute_agent=execute_agent,
-                trials_per_task=1,
-            )
-            promo = evaluate_statistical_gate_v2(
-                baseline_bundle,
-                final_bundle,
-                test_base,
-                test_cand,
-                bootstrap_seed=seed,
-            )
+        if test_tasks and merged and not propose_only:
+            if not ts_state.can_promote():
+                stop_reason = stop_reason or "test_budget_exhausted"
+            else:
+                ts_state = ts_state.record_attempt()
+                final_bundle = baseline_bundle
+                for p in merged:
+                    final_bundle, _ = self.tool_registry.apply_patch(final_bundle, p)
+                test_base = await self.benchmark_runner.run_suite(
+                    suite_name="test_baseline",
+                    agent_bundle=baseline_bundle,
+                    tasks=test_tasks,
+                    adapter_factory=adapter_factory,
+                    execute_agent=execute_agent,
+                    trials_per_task=trials_per_task,
+                )
+                test_cand = await self.benchmark_runner.run_suite(
+                    suite_name="test_candidate",
+                    agent_bundle=final_bundle,
+                    evaluator_bundle=baseline_bundle,
+                    tasks=test_tasks,
+                    adapter_factory=adapter_factory,
+                    execute_agent=execute_agent,
+                    trials_per_task=trials_per_task,
+                )
+                t_cost = round((test_base.mean_cost_usd + test_cand.mean_cost_usd) * len(test_tasks), 8)
+                stage_costs["test_gate"] = t_cost
+                total_cost += t_cost
+                promo = evaluate_statistical_gate_v2(
+                    baseline_bundle,
+                    final_bundle,
+                    test_base,
+                    test_cand,
+                    bootstrap_seed=seed,
+                )
+
+        stage_costs["total"] = round(sum(stage_costs.values()), 8)
 
         pr_res: PRCreateResult | None = None
         if merged:
@@ -848,13 +1040,15 @@ class FixerV2SearchLoop:
             seed=seed,
             baseline_version=baseline_bundle.manifest.version,
             test_budget_state=ts_state,
-            candidates_evaluated=evaluated,
+            propose_only_mode=propose_only,
+            candidates_evaluated=constrained if constrained else evaluated,
             pareto_candidate_ids=[c.candidate_id for c in pareto],
             selected_candidate_id=top_compatible[0].candidate_id if top_compatible else None,
             merged_patches=merged,
             highest_tier=highest_tier,
             promotion=promo,
             pr_result=pr_res,
+            stage_costs_usd=stage_costs,
             budget_exhausted_reason=stop_reason,
         )
 
@@ -866,6 +1060,7 @@ __all__ = [
     "DSPyProposalStrategy",
     "FixerV2SearchLoop",
     "GitProvider",
+    "GuardSetManager",
     "HostedClusterEmbedder",
     "LLMFixerStrategy",
     "LocalHashClusterEmbedder",
@@ -879,8 +1074,10 @@ __all__ = [
     "TemplateFixerStrategy",
     "classify_patch_tier",
     "cluster_failures_deterministic",
+    "compute_clustering_purity",
     "merge_non_conflicting_patches",
     "patch_canonical_hash",
     "scan_patch_safety",
     "select_cluster_embedder",
+    "validate_candidate_patch_set",
 ]
