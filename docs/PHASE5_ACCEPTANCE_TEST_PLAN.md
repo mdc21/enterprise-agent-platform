@@ -545,71 +545,7 @@ T5-4.1-4, T5-4.3-1, T5-4.5-1, T5-4.8-1
 DP4
 T5-5.9-1, T5-6.2-5, T5-7.1-1, T5-7.4-1
 
-## Appendix C: Parameters to settle before writing the tests
-
-Parameter
-Default in this plan
-Decide by
-Required-field fidelity target
-95%
-Start of 5a
-Attribution precision per class, and labelled set size
-0.8 and 200 failures
-Start of 5a
-Ingest throughput and p95 acknowledgement time
-Set from the Phase 4 baseline
-Start of 5a
-Payload sampling budget
-Set per tenant tier
-Start of 5a
-Split ratios and test attempt budget
-60/20/20 and 5
-Start of 5b
-Candidates per cluster, trials per candidate, plateau rounds
-To be set, plateau of 3 rounds
-Start of 5b
-Rejection similarity threshold
-0.95
-Start of 5b
-Canary stages and minimum traffic per stage
-1%, 5%, 25%, 100%; minimum to be set
-Start of 5c
-Rollback time and policy propagation target
-60 s; propagation to be set
-Start of 5c
-Sequential monitor false-alarm rate and power
-5% and 80%
-Start of 5c
-Holdback size and duration
-1 to 5% for 14 days
-Start of 5c
-Last-known-good policy TTL
-To be set
-Start of 5c
-First-bad-turn localization accuracy
-80%
-Start of 5d
-Evidence pack generation time
-2 minutes
-Start of 5d
-RPO and RTO
-To be set
-Start of 5d
-Capacity targets and error-rate budget
-From the Phase 4 baseline; 0.1%
-Start of 5d
-
-## Appendix D: Suggested build order for the test infrastructure
-
-TwoTenantHarness, GoldenTraceCorpus and FakeCollector, because tenant isolation and ingestion tests underpin every later workstream.
-FakeEmbedder and LabelledFailureSet, needed by attribution and clustering.
-GitHubFake, FakeCodeHost and FakeKMS, needed by Fixer v2 delivery and evidence signing.
-PlanOnlyAdapter, RoutingPolicyConformanceKit and SequentialMonitorSim, needed for sub-phase 5c.
-ScriptedUserSimulator and RecordedTranscripts, which can start earlier on the reference agents.
-
----
-
-## Appendix C (Settled Parameters from `LOAD_BASELINE_PHASE4.md` & User Decisions)
+## Appendix C: Settled Parameters (from `LOAD_BASELINE_PHASE4.md` & User Decisions)
 
 | Parameter | Settled Value | Rationale / Reference |
 |---|---|---|
@@ -630,4 +566,12 @@ ScriptedUserSimulator and RecordedTranscripts, which can start earlier on the re
 | RPO, RTO, OIDC revocation (`T5-7.3-2`, `T5-7.4-1`) | `RPO <= 15 min (900 s)`, `RTO <= 1 h (3600 s)`, OIDC revocation `<= 5 min` | Backup/restore drill & token TTL ceiling |
 | Capacity targets & soak error budget (`T5-7.8-1`, `T5-7.8-2`) | Derived from `LOAD_BASELINE_PHASE4.md` (`>= 150` req/s sustained outbox, `<= 0.1%` error over simulated `1 hour`) | Accelerated simulated load soak |
 | Design partner waiver (`T5-X-1`, `T5-2.6-3`) | Formal **Synthetic-Only Partner Waiver** recorded in `CLAIMS_REGISTER.md` + `.github/PULL_REQUEST_TEMPLATE.md` | Active until external partner onboarding |
+
+## Appendix D: Suggested build order for the test infrastructure
+
+TwoTenantHarness, GoldenTraceCorpus and FakeCollector, because tenant isolation and ingestion tests underpin every later workstream.
+FakeEmbedder and LabelledFailureSet, needed by attribution and clustering.
+GitHubFake, FakeCodeHost and FakeKMS, needed by Fixer v2 delivery and evidence signing.
+PlanOnlyAdapter, RoutingPolicyConformanceKit and SequentialMonitorSim, needed for sub-phase 5c.
+ScriptedUserSimulator and RecordedTranscripts, which can start earlier on the reference agents.
 
